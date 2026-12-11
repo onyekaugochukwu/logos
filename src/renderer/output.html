@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data: blob:; script-src 'self' file:; style-src 'self' 'unsafe-inline' file:; img-src file: data: blob:; media-src file: data: blob:; font-src file: data:">
+<title>Logos output</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; user-select: none; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #000; }
+  #stage { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0; overflow: hidden; }
+  .fade { animation: fade 0.25s ease-out; }
+  @keyframes fade { from { opacity: 0.25; } to { opacity: 1; } }
+</style>
+</head>
+<body>
+<div id="wrap"><div id="stage"></div></div>
+<script type="module" src="./output.mjs"></script>
+</body>
+</html>

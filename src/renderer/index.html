@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file: data: blob:; script-src 'self' file:; worker-src 'self' file: blob:; style-src 'self' 'unsafe-inline' file:; img-src file: data: blob:; media-src file: data: blob:; font-src file: data:">
+<title>Logos</title>
+<link rel="stylesheet" href="./app.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar"></header>
+  <div id="workspace">
+    <section id="plan" class="card"></section>
+    <section id="monitors" class="card"></section>
+  </div>
+  <section id="library" class="card">
+    <nav id="lib-tabs" aria-label="Library"></nav>
+    <div id="lib-list"></div>
+    <div id="lib-detail"></div>
+  </section>
+</div>
+<div id="modal-root"></div>
+<div id="toasts" aria-live="polite"></div>
+<div id="drop-hint" hidden>Drop to import — songs (.txt), slides (.pptx, .pdf), pictures, videos, music or Bibles</div>
+<script type="module" src="./app.mjs"></script>
+</body>
+</html>
