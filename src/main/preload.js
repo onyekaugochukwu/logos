@@ -7,10 +7,13 @@ const INVOKE = new Set([
   'dialog:open', 'file:exists', 'file:readBytes', 'file:readText', 'file:stat',
   'shell:openPath', 'shell:showItem', 'branding:setLogo',
   'presentation:newDir', 'presentation:saveSlide', 'presentation:deleteDir', 'presentation:convert',
-  'clipboard:read', 'output:getState', 'displays:get', 'displays:setOutput', 'output:setVisible'
+  'clipboard:read', 'output:getState', 'displays:get', 'displays:setOutput', 'output:setVisible',
+  'bible:readImport', 'file:saveText', 'shell:openExternal', 'songs:readFiles', 'songs:readFolder', 'songs:readEasyWorship',
+  'stage:setDisplay', 'stream:setDisplay', 'server:info', 'server:setEnabled', 'server:newPin', 'update:check', 'quick:show'
 ]);
-const SEND = new Set(['output:state', 'output:command', 'output:mediaStatus', 'output:key']);
-const ON = new Set(['displays:changed', 'output:state', 'output:command', 'output:mediaStatus', 'operator:key']);
+const SEND = new Set(['output:state', 'output:command', 'output:mediaStatus', 'output:key', 'output:tickerDone', 'show:state', 'remote:searchResult', 'quick:submit', 'quick:close']);
+const ON = new Set(['displays:changed', 'output:state', 'output:command', 'output:mediaStatus', 'operator:key', 'output:tickerDone',
+  'remote:command', 'remote:search', 'quick:scripture', 'quick:reset', 'update:available']);
 
 contextBridge.exposeInMainWorld('logos', {
   invoke(channel, ...args) {

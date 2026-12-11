@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#14171D">
+<title>Logos remote</title>
+<style>
+  :root { --bg: #0F1115; --panel: #171A21; --border: #2A2F3A; --text: #E9EBF0; --muted: #A3AAB8; --accent: #8E9BFF; --live: #FF5A5F; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, "Segoe UI", Roboto, sans-serif; font-size: 16px; }
+  button { font: inherit; color: inherit; border: 1px solid var(--border); background: var(--panel); border-radius: 14px; cursor: pointer; }
+  button:active { transform: scale(0.98); }
+  input { font: inherit; color: inherit; }
+  .wrap { max-width: 560px; margin: 0 auto; padding: 12px 12px 90px; display: flex; flex-direction: column; gap: 12px; }
+  .live { border: 2px solid var(--live); border-radius: 16px; padding: 12px 14px; background: #1B1416; min-height: 120px; }
+  .live .h { display: flex; justify-content: space-between; font-size: 12px; font-weight: 800; letter-spacing: 0.08em; color: var(--live); }
+  .live .t { margin-top: 6px; white-space: pre-line; font-size: 17px; line-height: 1.35; max-height: 150px; overflow: hidden; }
+  .live .n { margin-top: 8px; font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .big { display: grid; grid-template-columns: 1fr 1.6fr; gap: 10px; }
+  .big button { height: 92px; font-size: 22px; font-weight: 800; }
+  .big .nx { background: var(--accent); color: #10131C; border-color: var(--accent); }
+  .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .modes button { height: 52px; font-weight: 700; }
+  .modes button.on { background: var(--text); color: var(--bg); }
+  .tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; position: sticky; top: 0; background: var(--bg); padding: 4px 0; z-index: 2; }
+  .tabs button { height: 42px; font-weight: 700; }
+  .tabs button.on { background: var(--accent); color: #10131C; border-color: var(--accent); }
+  .list { display: flex; flex-direction: column; gap: 6px; }
+  .item { text-align: left; padding: 12px 14px; display: flex; gap: 10px; align-items: center; min-height: 52px; }
+  .item.live { border-color: var(--live); }
+  .item .c { font-size: 11px; font-weight: 800; color: var(--muted); width: 22px; flex-shrink: 0; }
+  .item .s { display: block; font-size: 13px; color: var(--muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .search { display: flex; gap: 8px; }
+  .search input { flex: 1; height: 48px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel); }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .row button { height: 48px; padding: 0 16px; font-weight: 700; flex: 1; }
+  .card { border: 1px solid var(--border); border-radius: 14px; padding: 12px; display: flex; flex-direction: column; gap: 10px; background: var(--panel); }
+  .card h3 { margin: 0; font-size: 13px; letter-spacing: 0.08em; color: var(--muted); }
+  .timer { font-size: 34px; font-weight: 800; font-variant-numeric: tabular-nums; text-align: center; }
+  textarea { width: 100%; min-height: 70px; border-radius: 12px; border: 1px solid var(--border); background: var(--bg); color: var(--text); padding: 10px; font: inherit; }
+  .pin { position: fixed; inset: 0; background: var(--bg); display: flex; align-items: center; justify-content: center; z-index: 10; }
+  .pin form { display: flex; flex-direction: column; gap: 12px; width: min(320px, 90vw); text-align: center; }
+  .pin input { height: 64px; font-size: 32px; text-align: center; letter-spacing: 0.4em; border-radius: 14px; border: 1px solid var(--border); background: var(--panel); }
+  .pin button { height: 54px; background: var(--accent); color: #10131C; font-weight: 800; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .offline .live .h::after { content: ' · reconnecting'; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="pin" id="pin" hidden>
+  <form id="pinform"><b style="font-size:22px">Logos remote</b><span class="muted">Type the 4-digit PIN shown in Logos (Tools → Phone remote).</span>
+    <input id="pinin" inputmode="numeric" maxlength="6" autocomplete="off"><button>Connect</button><span class="muted" id="pinerr"></span></form>
+</div>
+<div class="wrap">
+  <div class="live"><div class="h"><span>● LIVE</span><span id="pos"></span></div><div class="t" id="lt">Connecting…</div><div class="n" id="ln"></div></div>
+  <div class="big"><button id="prev">◀ Back</button><button class="nx" id="next">Next ▶</button></div>
+  <div class="modes"><button data-mode="black">Black</button><button data-mode="clear">Clear</button><button data-mode="logo">Logo</button></div>
+  <div class="tabs"><button data-tab="plan" class="on">Plan</button><button data-tab="search">Search</button><button data-tab="more">More</button></div>
+  <section id="tab-plan"><div class="list" id="plan"></div></section>
+  <section id="tab-search" hidden>
+    <form class="search" id="sform"><input id="q" type="search" placeholder="Song, jn 3 16, or any words" autocomplete="off"><button style="padding:0 16px;font-weight:700">Find</button></form>
+    <p class="muted">Tap a result to show it on the screen.</p>
+    <div class="list" id="results"></div>
+  </section>
+  <section id="tab-more" hidden style="display:flex;flex-direction:column;gap:12px">
+    <div class="card"><h3>TEXT SIZE ON SCREEN</h3><div class="row"><button data-scale="-1">A−</button><button data-scale="0">Reset</button><button data-scale="1">A+</button></div></div>
+    <div class="card"><h3>SERMON TIMER</h3><div class="timer" id="timer">00:00</div><div class="row"><button data-timer="toggle" id="tbtn">Start</button><button data-timer="reset">Reset</button></div></div>
+    <div class="card"><h3>MESSAGE TO STAGE</h3><textarea id="smsg" placeholder="e.g. 5 minutes left"></textarea><div class="row"><button id="smsgSend">Send to stage</button><button id="smsgClear">Clear</button></div></div>
+    <div class="card"><h3>SCROLLING MESSAGE ON SCREEN</h3><textarea id="tmsg" placeholder="e.g. Parent of child #12, please come to the children's church"></textarea><div class="row"><button id="tmsgShow">Show</button><button id="tmsgHide">Hide</button></div></div>
+  </section>
+</div>
+<script src="/common.js"></script>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const params = new URLSearchParams(location.search);
+  let pin = params.get('pin') || localStorage.getItem('logos-pin') || '';
+  let state = {};
+
+  async function checkPin() {
+    const r = await fetch('/api/check?pin=' + encodeURIComponent(pin)).catch(() => null);
+    const ok = r && r.ok;
+    $('pin').hidden = ok;
+    if (ok) localStorage.setItem('logos-pin', pin);
+    return ok;
+  }
+  $('pinform').onsubmit = async (e) => { e.preventDefault(); pin = $('pinin').value.trim(); if (!(await checkPin())) $('pinerr').textContent = 'That PIN did not work, or phone access is switched off in Logos.'; };
+  checkPin();
+
+  async function cmd(body) {
+    const r = await fetch('/api/command?pin=' + encodeURIComponent(pin), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null);
+    if (r && r.status === 401) $('pin').hidden = false;
+    if (navigator.vibrate) navigator.vibrate(15);
+  }
+
+  const live = LogosLive.connect((s) => { state = s; draw(); });
+  function draw() {
+    const L = state.live;
+    const modeName = { black: 'Black screen', clear: 'Text hidden', logo: 'Logo screen' }[state.mode];
+    $('lt').textContent = modeName ? modeName : L ? (L.text || L.title) : 'Nothing on screen';
+    $('pos').textContent = L ? `${L.title}${L.count > 1 ? ` ${L.index + 1}/${L.count}` : ''}` : '';
+    $('ln').textContent = state.next ? 'Next: ' + (state.next.label ? state.next.label + ' — ' : '') + (state.next.text || '').replace(/\n/g, ' / ') : '';
+    document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', state.mode === b.dataset.mode));
+    const plan = state.plan || { items: [] };
+    $('plan').innerHTML = plan.items.map((it, i) => `<button class="item ${it.live ? 'live' : ''}" data-plan="${i}"><span class="c">${esc(it.code)}</span><span>${esc(it.title)}</span></button>`).join('') || '<p class="muted">The plan is empty.</p>';
+    $('tbtn').textContent = state.timer && state.timer.running ? 'Pause' : 'Start';
+  }
+  setInterval(() => {
+    const ms = LogosLive.timerMs(state.timer, live.now());
+    $('timer').textContent = ms == null ? '00:00' : LogosLive.fmt(ms);
+  }, 300);
+
+  $('prev').onclick = () => cmd({ action: 'prev' });
+  $('next').onclick = () => cmd({ action: 'next' });
+  document.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => cmd({ action: 'mode', mode: b.dataset.mode })));
+  document.querySelectorAll('[data-tab]').forEach((b) => (b.onclick = () => {
+    document.querySelectorAll('[data-tab]').forEach((x) => x.classList.toggle('on', x === b));
+    ['plan', 'search', 'more'].forEach((t) => ($('tab-' + t).hidden = t !== b.dataset.tab));
+    if (b.dataset.tab === 'search') $('q').focus();
+  }));
+  $('plan').onclick = (e) => { const b = e.target.closest('[data-plan]'); if (b) cmd({ action: 'plan', index: +b.dataset.plan }); };
+  $('sform').onsubmit = async (e) => {
+    e.preventDefault();
+    const q = $('q').value.trim();
+    if (!q) return;
+    $('results').innerHTML = '<p class="muted">Searching…</p>';
+    const r = await fetch('/api/search?pin=' + encodeURIComponent(pin) + '&q=' + encodeURIComponent(q)).then((x) => x.json()).catch(() => ({ results: [] }));
+    window._results = r.results || [];
+    $('results').innerHTML = window._results.map((x, i) => `<button class="item" data-res="${i}"><span class="c">${esc(x.code)}</span><span><b>${esc(x.title)}</b><span class="s">${esc(x.sub || '')}</span></span></button>`).join('') || '<p class="muted">Nothing found.</p>';
+  };
+  $('results').onclick = (e) => { const b = e.target.closest('[data-res]'); if (b) cmd({ action: 'show', src: window._results[+b.dataset.res].src }); };
+  document.querySelectorAll('[data-scale]').forEach((b) => (b.onclick = () => cmd({ action: 'textScale', delta: +b.dataset.scale })));
+  document.querySelectorAll('[data-timer]').forEach((b) => (b.onclick = () => cmd({ action: 'timer', op: b.dataset.timer })));
+  $('smsgSend').onclick = () => cmd({ action: 'stageMessage', text: $('smsg').value });
+  $('smsgClear').onclick = () => { $('smsg').value = ''; cmd({ action: 'stageMessage', text: '' }); };
+  $('tmsgShow').onclick = () => cmd({ action: 'ticker', text: $('tmsg').value, on: true });
+  $('tmsgHide').onclick = () => cmd({ action: 'ticker', on: false });
+</script>
+</body>
+</html>

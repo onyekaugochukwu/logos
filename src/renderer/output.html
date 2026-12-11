@@ -10,10 +10,15 @@
   #stage { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; transform-origin: 0 0; overflow: hidden; }
   .fade { animation: fade 0.25s ease-out; }
   @keyframes fade { from { opacity: 0.25; } to { opacity: 1; } }
+  #ticker { position: fixed; left: 0; right: 0; bottom: 0; height: 8.5vh; background: rgba(160, 20, 30, 0.92); color: #fff; overflow: hidden; display: none; align-items: center; z-index: 5; font-family: "Segoe UI", Arial, sans-serif; font-weight: 700; font-size: 4.6vh; box-shadow: 0 -4px 20px rgba(0,0,0,0.35); }
+  #ticker.on { display: flex; }
+  #ticker span { white-space: nowrap; position: absolute; left: 0; will-change: transform; }
 </style>
 </head>
 <body>
 <div id="wrap"><div id="stage"></div></div>
+<div id="ticker"><span id="ticker-text"></span></div>
+<audio id="bgm" loop preload="auto"></audio>
 <script type="module" src="./output.mjs"></script>
 </body>
 </html>

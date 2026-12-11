@@ -1,10 +1,13 @@
 {
   "name": "logos",
   "productName": "Logos",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Logos — worship presentation software for songs, Bible verses, slides, images and video.",
   "main": "src/main/main.js",
-  "author": "Logos contributors",
+  "author": {
+    "name": "Logos contributors",
+    "email": "logos@users.noreply.github.com"
+  },
   "license": "MIT",
   "private": true,
   "scripts": {
@@ -12,11 +15,15 @@
     "start": "electron .",
     "test": "node --test test/*.test.mjs",
     "dist:win": "electron-builder --win nsis portable --x64",
-    "dist:linux": "electron-builder --linux AppImage",
-    "dist:win:linux": "electron-builder --win portable --x64 && bash scripts/build-installer.sh"
+    "dist:linux": "electron-builder --linux AppImage deb --x64",
+    "dist:win:linux": "electron-builder --win portable --x64 && bash scripts/build-installer.sh",
+    "dist:mac": "electron-builder --mac dmg --x64 --arm64",
+    "bibles": "node scripts/build-bibles.mjs"
   },
   "dependencies": {
-    "jszip": "^3.10.1"
+    "jszip": "^3.10.1",
+    "qrcode": "^1.5.4",
+    "sql.js": "^1.17.0"
   },
   "devDependencies": {
     "electron": "^45.0.0",
@@ -34,8 +41,7 @@
     "files": [
       "src/**/*",
       "data/**/*",
-      "package.json",
-      "node_modules/jszip/**/*"
+      "package.json"
     ],
     "win": {
       "icon": "build/icon.ico",
@@ -58,8 +64,32 @@
       "artifactName": "Logos-Portable-${version}.${ext}"
     },
     "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
       "icon": "build/icon.png",
-      "category": "Office"
+      "category": "Office",
+      "maintainer": "Logos contributors <logos@users.noreply.github.com>",
+      "synopsis": "Worship presentation software",
+      "artifactName": "Logos-${version}-linux-${arch}.${ext}"
+    },
+    "afterPack": "build/after-pack.js",
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.png",
+      "identity": null,
+      "artifactName": "Logos-${version}-mac-${arch}.${ext}"
     }
-  }
+  },
+  "homepage": "https://github.com/onyekaugochukwu/logos"
 }

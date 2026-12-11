@@ -46,7 +46,8 @@ function numberPrefix(s) {
     .replace(/^(third|3rd|iii)(?=\s)/, '3');
 }
 
-export function resolveBook(raw) {
+// extraNames: book names of the loaded translation (e.g. Yoruba "Johanu"), tried after English.
+export function resolveBook(raw, extraNames = null) {
   let s = numberPrefix(normalize(raw).trim().replace(/\./g, ' ').replace(/\s+/g, ' '));
   const key = s.replace(/\s/g, '');
   if (!key) return -1;
@@ -55,16 +56,23 @@ export function resolveBook(raw) {
   if (exact >= 0) return exact;
   const starts = BOOK_KEYS.map((k, i) => (k.startsWith(key) ? i : -1)).filter((i) => i >= 0);
   if (starts.length === 1) return starts[0];
+  if (extraNames && extraNames.length) {
+    const keys = extraNames.map((n) => numberPrefix(normalize(n || '')).replace(/[\s.]/g, ''));
+    const ex = keys.indexOf(key);
+    if (ex >= 0) return ex;
+    const st = keys.map((k, i) => (k && k.startsWith(key) ? i : -1)).filter((i) => i >= 0);
+    if (st.length === 1) return st[0];
+  }
   return -1;
 }
 
 // Returns {book, chapter, vStart, vEnd} (vStart/vEnd may be null for a whole chapter),
 // {book} alone when only a book name was typed, or null.
-export function parseReference(input) {
+export function parseReference(input, extraNames = null) {
   const s = normalize(input).trim().replace(/\s+/g, ' ');
-  const m = s.match(/^((?:[1-3]|i{1,3}|first|second|third|1st|2nd|3rd)?\s*[a-z][a-z .]*?)\s*(\d+)?(?:\s*[:.,\s]\s*(\d+)(?:\s*-\s*(\d+))?)?\s*$/);
+  const m = s.match(/^((?:[1-3]|i{1,3}|first|second|third|1st|2nd|3rd)?\s*\p{L}[\p{L}\p{M} .']*?)\s*(\d+)?(?:\s*[:.,\s]\s*(\d+)(?:\s*-\s*(\d+))?)?\s*$/u);
   if (!m) return null;
-  const book = resolveBook(m[1]);
+  const book = resolveBook(m[1], extraNames);
   if (book < 0) return null;
   if (!m[2]) return { book };
   const chapter = parseInt(m[2], 10);
@@ -125,16 +133,24 @@ export function searchVerses(index, q, { scope = 'all', limit = 1000 } = {}) {
 }
 
 // Turns a chapter into slides, `perSlide` verses each.
-export function chapterSlides(bible, book, chapter, perSlide, translationLabel, showReference = true) {
+// second: optional second translation shown under the first (same verse numbers).
+export function chapterSlides(bible, book, chapter, perSlide, translationLabel, showReference = true, second = null) {
   const verses = bible.books[book].chapters[chapter - 1];
+  const verses2 = second?.books[book]?.chapters[chapter - 1] || null;
   const slides = [];
   for (let i = 0; i < verses.length; i += perSlide) {
     const group = verses.slice(i, i + perSlide);
     const first = i + 1;
     const last = i + group.length;
     const text = group.length === 1 ? group[0] : group.map((t, k) => `${first + k} ${t}`).join(' ');
-    const ref = formatReference(bible, book, chapter, first, last) + (translationLabel ? ` (${translationLabel})` : '');
-    slides.push({ type: 'text', kind: 'bible', text, caption: showReference ? ref : '', label: ref.replace(/ \(.*\)$/, ''), verse: first, verseEnd: last });
+    const label2 = verses2 ? ` / ${second.id}` : '';
+    const ref = formatReference(bible, book, chapter, first, last) + (translationLabel ? ` (${translationLabel}${label2})` : '');
+    const slide = { type: 'text', kind: 'bible', text, caption: showReference ? ref : '', label: formatReference(bible, book, chapter, first, last), verse: first, verseEnd: last };
+    if (verses2) {
+      const g2 = verses2.slice(i, i + perSlide);
+      slide.text2 = g2.length === 1 ? g2[0] : g2.map((t, k) => (t ? `${first + k} ${t}` : '')).filter(Boolean).join(' ');
+    }
+    slides.push(slide);
   }
   return slides;
 }

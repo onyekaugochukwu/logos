@@ -111,3 +111,21 @@ async function extractText(file) {
 }
 
 module.exports = { exportWithPowerPoint, convertWithLibreOffice, extractText, findSoffice };
+
+// Mac: Keynote (free on every Mac) opens .key, .pptx and .ppt files and exports a PDF.
+async function exportWithKeynote(file, outDir) {
+  if (process.platform !== 'darwin') return null;
+  if (!fs.existsSync('/Applications/Keynote.app')) return null;
+  const out = path.join(outDir, 'slides.pdf');
+  const script = `
+    set inFile to POSIX file ${JSON.stringify(path.resolve(file))}
+    set outFile to POSIX file ${JSON.stringify(out)}
+    tell application "Keynote"
+      set theDoc to open inFile
+      export theDoc to file outFile as PDF
+      close theDoc saving no
+    end tell`;
+  await run('osascript', ['-e', script], 180000);
+  return fs.existsSync(out) ? out : null;
+}
+module.exports.exportWithKeynote = exportWithKeynote;

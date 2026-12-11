@@ -140,8 +140,30 @@ export function sectionsToText(sections) {
   return sections.map((s) => `${s.label}\n${s.lines.join('\n')}`).join('\n\n');
 }
 
+// Song slides. If the song has a second language (song.lyrics2) with the same section
+// labels, each slide also gets text2: the matching lines in that language.
 export function songSlides(song, maxLines) {
-  return sectionsToSlides(parseSections(song.lyrics), maxLines);
+  const sections = parseSections(song.lyrics);
+  const slides = sectionsToSlides(sections, maxLines);
+  if (!song.lyrics2 || !song.lyrics2.trim()) return slides;
+  const second = parseSections(song.lyrics2);
+  const byLabel = {};
+  second.forEach((s) => (byLabel[s.label] = byLabel[s.label] || []).push(s));
+  const seen = {};
+  let k = 0;
+  sections.forEach((sec, si) => {
+    const list = byLabel[sec.label];
+    const occ = (seen[sec.label] = (seen[sec.label] ?? -1) + 1);
+    const other = list ? list[Math.min(occ, list.length - 1)] : second[si];
+    const n = maxLines > 0 ? Math.ceil(sec.lines.length / maxLines) : 1;
+    const mine = slides.slice(k, k + n);
+    if (other) {
+      const per = Math.ceil(other.lines.length / mine.length);
+      mine.forEach((sl, i) => { sl.text2 = other.lines.slice(i * per, (i + 1) * per).join('\n'); });
+    }
+    k += n;
+  });
+  return slides;
 }
 
 // Short code for a section label: Verse 2 → V2, Chorus → C, Bridge → B.

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Logos stage display</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: "Segoe UI", Arial, sans-serif; overflow: hidden; }
+  body.window { cursor: none; }
+  #wrap { height: 100%; display: grid; grid-template-rows: auto 1fr auto; }
+  header { display: flex; align-items: center; gap: 3vw; padding: 1.6vh 2.5vw; background: #111; border-bottom: 1px solid #333; }
+  #item { flex: 1; min-width: 0; font-size: 2.6vh; color: #BFC5D2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #item b { color: #fff; }
+  #timer { font-size: 6vh; font-weight: 800; font-variant-numeric: tabular-nums; color: #3DD68C; }
+  #timer.warn { color: #F0B44C; } #timer.over { color: #FF5A5F; animation: blink 1s steps(2) infinite; }
+  #timer.idle { color: #555; }
+  #clock { font-size: 6vh; font-weight: 700; font-variant-numeric: tabular-nums; }
+  #mode { font-size: 2.2vh; font-weight: 800; letter-spacing: 0.1em; padding: 0.6vh 1vw; border-radius: 6px; background: #FF5A5F; color: #000; }
+  #mode:empty { display: none; }
+  main { position: relative; padding: 3vh 4vw; display: flex; flex-direction: column; justify-content: center; min-height: 0; }
+  #now { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; justify-content: safe center; text-align: center; line-height: 1.25; white-space: pre-line; font-weight: 600; }
+  #now .t2 { color: #9FD0FF; font-weight: 500; font-size: 0.8em; margin-top: 0.4em; }
+  #now .cap { color: #F0B44C; font-size: 0.45em; margin-top: 0.6em; font-weight: 600; letter-spacing: 0.05em; }
+  footer { padding: 2vh 4vw 3vh; border-top: 1px solid #333; background: #0B0B0B; min-height: 16vh; box-sizing: border-box; }
+  footer .lbl { font-size: 2vh; font-weight: 800; letter-spacing: 0.12em; color: #6B7280; margin-bottom: 0.8vh; }
+  #next { font-size: 3.4vh; color: #9CA3AF; white-space: pre-line; max-height: 11vh; overflow: hidden; line-height: 1.3; }
+  #msg { flex-shrink: 0; margin-bottom: 2vh; padding: 1.5vh 2vw; border-radius: 12px; background: #F0B44C; color: #000; font-size: 4.5vh; font-weight: 800; text-align: center; display: none; }
+  #msg.on { display: block; animation: pulse 1.4s ease-in-out infinite; }
+  .offline #item::after { content: '  · reconnecting…'; color: #FF5A5F; }
+  @keyframes blink { 50% { opacity: 0.35; } }
+  @keyframes pulse { 50% { filter: brightness(1.25); } }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <header><div id="item">Waiting for Logos…</div><span id="mode"></span><div id="timer" class="idle">--:--</div><div id="clock"></div></header>
+  <main><div id="msg"></div><div id="now"></div></main>
+  <footer><div class="lbl">NEXT</div><div id="next"></div></footer>
+</div>
+<script src="/common.js"></script>
+<script>
+  if (new URLSearchParams(location.search).has('window')) document.body.classList.add('window');
+  const $ = (id) => document.getElementById(id);
+  let state = {};
+  const esc = (s) => String(s ?? '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const live = LogosLive.connect((s) => { state = s; draw(); });
+  function draw() {
+    const L = state.live;
+    $('item').innerHTML = L ? `<b>${esc(L.title)}</b>${L.label && L.label !== L.title ? ' · ' + esc(L.label) : ''}${L.count > 1 ? `  (${L.index + 1}/${L.count})` : ''}` : (state.church ? esc(state.church) : 'Nothing on screen');
+    $('mode').textContent = { black: 'BLACK', clear: 'TEXT HIDDEN', logo: 'LOGO' }[state.mode] || '';
+    const msg = $('msg');
+    msg.textContent = state.stageMessage || '';
+    msg.classList.toggle('on', !!state.stageMessage);
+    const now = $('now');
+    if (L && L.text) {
+      now.innerHTML = esc(L.text) + (L.text2 ? `<div class="t2">${esc(L.text2)}</div>` : '') + (L.caption ? `<div class="cap">${esc(L.caption)}</div>` : '');
+    } else if (L) {
+      now.innerHTML = `<span style="color:#6B7280">${esc({ image: 'Picture', video: 'Video', audio: 'Music', logo: 'Logo screen', countdown: 'Countdown', blank: 'Blank' }[L.type] || L.type)}</span>`;
+    } else now.innerHTML = '';
+    LogosLive.fit(now, Math.round(window.innerHeight * 0.085));
+    $('next').textContent = state.next ? (state.next.label ? state.next.label + ' — ' : '') + (state.next.text || '') : '—';
+    tick();
+  }
+  function tick() {
+    const n = live.now();
+    $('clock').textContent = new Date(n).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const t = state.timer;
+    const el = $('timer');
+    const ms = LogosLive.timerMs(t, n);
+    if (ms == null || (!t.running && !t.base)) { el.textContent = t && t.countdown ? LogosLive.fmt(t.countdown * 60000) : '--:--'; el.className = 'idle'; return; }
+    el.textContent = LogosLive.fmt(ms);
+    el.className = t.countdown ? (ms < 0 ? 'over' : ms < 120000 ? 'warn' : '') : '';
+  }
+  setInterval(tick, 250);
+  window.addEventListener('resize', draw);
+</script>
+</body>
+</html>

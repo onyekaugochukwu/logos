@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Logos livestream lower thirds</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; font-family: "Segoe UI", Arial, sans-serif; }
+  #band { position: absolute; left: 5%; right: 5%; padding: 1.4vw 2.4vw; border-radius: 0.8vw; text-align: center; color: #fff; opacity: 0; transform: translateY(12px); transition: opacity 0.3s, transform 0.3s; box-sizing: border-box; max-height: 40%; overflow: hidden; }
+  #band.on { opacity: 1; transform: none; }
+  #band.bottom { bottom: 5%; } #band.top { top: 5%; }
+  #text { white-space: pre-line; line-height: 1.25; font-weight: 600; }
+  #text2 { white-space: pre-line; line-height: 1.25; opacity: 0.85; margin-top: 0.3em; font-size: 0.8em; }
+  #cap { margin-top: 0.4em; font-size: 0.5em; letter-spacing: 0.06em; opacity: 0.85; font-weight: 600; }
+  #text2:empty, #cap:empty { display: none; }
+</style>
+</head>
+<body>
+<div id="band" class="bottom"><div id="text"></div><div id="text2"></div><div id="cap"></div></div>
+<script src="/common.js"></script>
+<script>
+  const params = new URLSearchParams(location.search);
+  const band = document.getElementById('band');
+  const hex = (h, a) => { const m = String(h || '#000').replace('#', '').match(/../g) || ['00', '00', '00']; return `rgba(${parseInt(m[0], 16)},${parseInt(m[1], 16)},${parseInt(m[2], 16)},${a})`; };
+  LogosLive.connect((s) => {
+    const st = s.stream || {};
+    // As a Logos window the background is the key colour (default green) for chroma-keying.
+    // As an OBS/vMix browser source it stays transparent.
+    const bg = params.get('bg') || (params.has('window') ? st.background || '#00FF00' : 'transparent');
+    document.body.style.background = bg;
+    band.className = st.position === 'top' ? 'top' : 'bottom';
+    band.style.background = hex(st.band || '#000000', st.bandOpacity ?? 0.65);
+    band.style.color = st.color || '#fff';
+    const vw = window.innerWidth / 100;
+    band.style.fontSize = Math.round(((st.size || 54) / 1920) * 100 * vw) + 'px';
+    const L = s.live;
+    const allowed = L && L.text && s.mode === 'normal' && ((L.kind === 'bible' && st.showBible !== false) || (L.kind !== 'bible' && st.showSongs !== false));
+    if (allowed) {
+      document.getElementById('text').textContent = L.text;
+      document.getElementById('text2').textContent = L.text2 || '';
+      document.getElementById('cap').textContent = st.showReference !== false ? L.caption || '' : '';
+    }
+    band.classList.toggle('on', !!allowed);
+  });
+</script>
+</body>
+</html>

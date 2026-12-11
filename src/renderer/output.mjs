@@ -1,11 +1,12 @@
 // Projector output window: shows whatever the operator sends, scaled to fill the screen.
-import { renderStage, STAGE_W, STAGE_H } from './lib/render.mjs';
+import { renderStage, STAGE_W, STAGE_H, fileUrl } from './lib/render.mjs';
 
 const api = window.logos;
 const stage = document.getElementById('stage');
 let cleanup = () => {};
 let media = null;
 let lastKey = null;
+let lastSig = null;
 let statusTimer = null;
 
 function fit() {
@@ -28,8 +29,61 @@ function sendStatus() {
   });
 }
 
+// Scrolling message ("ticker") over whatever is showing.
+const tickerEl = document.getElementById('ticker');
+const tickerText = document.getElementById('ticker-text');
+let tickerId = null;
+let tickerAnim = null;
+function updateTicker(t) {
+  if (!t || !t.on || !t.text) {
+    tickerId = null;
+    tickerAnim?.cancel();
+    tickerEl.classList.remove('on');
+    return;
+  }
+  if (t.id === tickerId) return;
+  tickerId = t.id;
+  tickerText.textContent = t.text;
+  tickerEl.classList.add('on');
+  tickerAnim?.cancel();
+  const W = window.innerWidth;
+  const tw = tickerText.offsetWidth;
+  const pxPerSec = { slow: 0.08, normal: 0.12, fast: 0.18 }[t.speed || 'normal'] * W;
+  tickerAnim = tickerText.animate([{ transform: `translateX(${W}px)` }, { transform: `translateX(${-tw - 40}px)` }], {
+    duration: ((W + tw + 40) / pxPerSec) * 1000, iterations: Math.max(1, t.repeat || 3), easing: 'linear'
+  });
+  tickerAnim.onfinish = () => { tickerEl.classList.remove('on'); tickerId = null; api.send('output:tickerDone'); };
+}
+
+// Background music for announcement loops; keeps playing while the slides change.
+const bgm = document.getElementById('bgm');
+let bgmPath = null;
+let fadeTimer = null;
+function updateMusic(path) {
+  if (path === bgmPath) return;
+  bgmPath = path;
+  clearInterval(fadeTimer);
+  if (!path) {
+    // Fade out over a second.
+    fadeTimer = setInterval(() => {
+      bgm.volume = Math.max(0, bgm.volume - 0.1);
+      if (bgm.volume <= 0.01) { clearInterval(fadeTimer); bgm.pause(); }
+    }, 100);
+    return;
+  }
+  bgm.src = fileUrl(path);
+  bgm.volume = 1;
+  bgm.play().catch(() => {});
+}
+
 function show(state) {
   if (!state) return;
+  updateTicker(state.ticker);
+  updateMusic(state.mode === 'black' ? null : state.bgAudio || null);
+  // Nothing on the slide changed (e.g. only the ticker did): leave the slide alone.
+  const sig = JSON.stringify([state.key, state.mode, state.theme, state.branding, state.adjust, state.slide]);
+  if (sig === lastSig) return;
+  lastSig = sig;
   // Same slide sent again (e.g. theme tweak) without restarting media.
   const key = state.key;
   const restartMedia = key !== lastKey;

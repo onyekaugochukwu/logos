@@ -1,9 +1,10 @@
 // Logos operator console.
 import { parseQuery, searchList, highlight, snippet, escapeHtml as esc, normalize } from './lib/search.mjs';
 import { BOOKS, parseReference, buildIndex, searchVerses, chapterSlides, formatReference, clampReference } from './lib/bible.mjs';
-import { cleanPasted, parseSections, sectionsToSlides, sectionsToText, songSlides, labelCode } from './lib/lyrics.mjs';
+import { cleanPasted, parseSections, sectionsToText, songSlides, labelCode } from './lib/lyrics.mjs';
 import { mountMonitor, fileUrl, FALLBACK_THEME, formatClock } from './lib/render.mjs';
 import { applyUiTheme, UI_CHOICES } from './lib/ui-themes.mjs';
+import { parseBibleText, parseBibleEntries } from './lib/bible-formats.mjs';
 
 const api = window.logos;
 const $ = (s, r = document) => r.querySelector(s);
@@ -28,7 +29,7 @@ const ICON = {
 
 // ---------------------------------------------------------------------------
 // State
-const S = { settings: {}, songs: [], media: [], themes: [], presentations: [], plans: [], bibles: [], displays: null, info: {} };
+const S = { settings: {}, songs: [], media: [], themes: [], presentations: [], plans: [], usage: [], favorites: [], recent: [], bibles: [], displays: null, info: {} };
 const UI = {
   tab: 'songs',
   q: { songs: '', bible: '', media: '', presentations: '', themes: '' },
@@ -48,8 +49,50 @@ const UI = {
   planSel: null,
   mediaStatus: null,
   digits: '',
-  digitTimer: null
+  digitTimer: null,
+  secondBible: null,
+  adjust: {},
+  ticker: { on: false, text: '', id: 0 },
+  timer: { running: false, base: 0, startedAt: 0, countdown: null },
+  stageMessage: '',
+  loopTimer: null,
+  songFilter: 'all',
+  themeCheckpointFor: null,
+  update: null
 };
+
+// ---------------------------------------------------------------------------
+// Undo / redo: snapshots of the stores an action is about to change.
+const UNDO = [];
+const REDO = [];
+function checkpoint(label, keys) {
+  UNDO.push({ label, data: keys.map((k) => [k, structuredClone(S[k])]) });
+  if (UNDO.length > 60) UNDO.shift();
+  REDO.length = 0;
+}
+function restoreStep(from, to, verb) {
+  const step = from.pop();
+  if (!step) return toast(verb === 'Undid' ? 'Nothing to undo' : 'Nothing to redo', false, 1200);
+  to.push({ label: step.label, data: step.data.map(([k]) => [k, structuredClone(S[k])]) });
+  for (const [k, v] of step.data) { S[k] = v; save(k); }
+  refreshAll();
+  toast(`${verb}: ${step.label}`, false, 1800);
+}
+const undo = () => restoreStep(UNDO, REDO, 'Undid');
+const redo = () => restoreStep(REDO, UNDO, 'Redid');
+function refreshAll() {
+  if (UI.open?.ref) {
+    try { openItem(buildItem(UI.open.ref, UI.open.planIndex), UI.previewIdx); } catch { UI.open = null; }
+  }
+  reindexLive();
+  renderTopbar();
+  renderPlan();
+  renderList();
+  renderDetail();
+  updatePreview();
+  updateLive();
+  publishShow();
+}
 
 // ---------------------------------------------------------------------------
 // Storage
@@ -166,7 +209,7 @@ function buildItem(src, planIndex = null) {
       if (!UI.bible) return { ...base, key: 'nobible', type: 'missing', title: 'No Bible loaded', slides: [] };
       const r = clampReference(UI.bible, src);
       if (!r) return { ...base, key: 'nobible', type: 'missing', title: 'Not in this Bible', slides: [] };
-      let slides = chapterSlides(UI.bible, r.book, r.chapter, S.settings.versesPerSlide || 1, UI.bible.id, S.settings.showReference !== false);
+      let slides = chapterSlides(UI.bible, r.book, r.chapter, S.settings.versesPerSlide || 1, UI.bible.id, S.settings.showReference !== false, secondFor());
       let focus = 0;
       if (r.vStart != null && !src.wholeChapter) slides = slides.filter((s) => s.verseEnd >= r.vStart && s.verse <= r.vEnd);
       else if (r.vStart != null) focus = Math.max(0, slides.findIndex((s) => s.verseEnd >= r.vStart));
@@ -182,11 +225,27 @@ function buildItem(src, planIndex = null) {
     case 'presentation': {
       const p = presById(src.presentationId);
       if (!p) return { ...base, key: 'missing:' + src.id, type: 'missing', title: 'Missing slides', slides: [] };
-      const slides = p.slides.map((s, i) => (s.image ? { type: 'image', path: s.image, label: 'Slide ' + (i + 1), text: s.text || '' } : { type: 'text', kind: 'song', text: s.text || '', label: 'Slide ' + (i + 1) }));
-      return { ...base, key: 'pres:' + p.id, type: 'presentation', title: p.name, sub: methodName(p.method), slides };
+      const slides = presentationSlides(p);
+      return { ...base, key: 'pres:' + p.id, type: 'presentation', title: p.name, sub: methodName(p.method), slides, sermon: p.outline != null };
     }
     case 'countdown':
       return { ...base, key: 'countdown:' + (src.id || 'x'), type: 'countdown', title: src.title || 'Countdown', slides: [{ type: 'countdown', minutes: src.minutes || S.settings.defaultCountdownMinutes || 5, label: 'Service begins in' }] };
+    case 'loop': {
+      let slides = [];
+      const p = src.presentationId ? presById(src.presentationId) : null;
+      if (p) slides = presentationSlides(p);
+      for (const id of src.mediaIds || []) {
+        const m = mediaById(id);
+        if (m && m.type === 'image') slides.push({ type: 'image', path: m.path, label: m.name });
+      }
+      const music = src.musicId ? mediaById(src.musicId)?.path || null : null;
+      const seconds = clamp(+src.seconds || 8, 2, 600);
+      return {
+        ...base, key: 'loop:' + (src.id || 'x'), type: 'loop', title: src.title || 'Announcement loop',
+        sub: `${slides.length} slides · every ${seconds}s${music ? ' · with music' : ''}`,
+        slides: slides.length ? slides : [{ type: 'blank', label: 'No slides chosen yet' }], loop: { seconds, music }
+      };
+    }
     case 'logo':
       return { ...base, key: 'logo:' + (src.id || 'x'), type: 'logo', title: src.title || 'Logo screen', slides: [{ type: 'logo', label: 'Logo screen' }] };
     case 'blank':
@@ -204,10 +263,55 @@ function planItemInfo(pi) {
     }
     case 'media': { const m = mediaById(pi.mediaId); return { code: m ? m.type[0].toUpperCase() : '?', cls: 'media', title: m?.name || 'Missing file' }; }
     case 'presentation': return { code: 'P', cls: 'pres', title: presById(pi.presentationId)?.name || 'Missing slides' };
+    case 'loop': return { code: '↻', cls: 'pres', title: (pi.title || 'Announcement loop') + ` · ${pi.seconds || 8}s` };
     case 'countdown': return { code: '⏱', cls: 'countdown', title: (pi.title || 'Countdown') + ` · ${pi.minutes || 5} min` };
     case 'logo': return { code: 'L', cls: 'logo', title: pi.title || 'Logo screen' };
     default: return { code: '—', cls: 'blank', title: pi.title || 'Blank screen' };
   }
+}
+
+// Today's date (or any date) as YYYY-MM-DD in local time.
+function localDate(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function bookNames() {
+  return UI.bible ? UI.bible.books.map((b) => b.name) : null;
+}
+
+// The second translation shown under the first, if one is chosen.
+function secondFor() {
+  return UI.secondBible && UI.bible && UI.secondBible.id !== UI.bible.id ? UI.secondBible : null;
+}
+
+function presentationSlides(p) {
+  if (p.outline != null) return sermonSlides(p.outline);
+  return (p.slides || []).map((s, i) => (s.image ? { type: 'image', path: s.image, label: 'Slide ' + (i + 1), text: s.text || '' } : { type: 'text', kind: 'song', text: s.text || '', label: 'Slide ' + (i + 1) }));
+}
+
+// Sermon notes → slides. Blank lines separate slides. A line that is just a Bible
+// reference becomes the verse slides; "# Heading" is a heading; "- point" a bullet.
+function sermonSlides(outline) {
+  const blocks = String(outline || '').replace(/\r\n?/g, '\n').split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
+  const slides = [];
+  let point = 0;
+  for (const block of blocks) {
+    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 1 && UI.bible) {
+      const ref = parseReference(lines[0].replace(/^(read|reading|text|scripture)\s*:\s*/i, ''), bookNames());
+      const r = ref && ref.chapter ? clampReference(UI.bible, ref) : null;
+      if (r) {
+        let vs = chapterSlides(UI.bible, r.book, r.chapter, S.settings.versesPerSlide || 1, UI.bible.id, true, secondFor());
+        if (r.vStart != null) vs = vs.filter((x) => x.verseEnd >= r.vStart && x.verse <= r.vEnd);
+        slides.push(...vs);
+        continue;
+      }
+    }
+    const heading = lines[0].startsWith('#');
+    const text = lines.map((l) => l.replace(/^#+\s*/, '').replace(/^[-*•]\s+/, '• ')).join('\n');
+    slides.push({ type: 'text', kind: 'sermon', text, label: heading ? text.split('\n')[0].slice(0, 40) : 'Point ' + ++point });
+  }
+  return slides;
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +337,7 @@ function setPreview(i) {
   t?.scrollIntoView({ block: 'nearest' });
 }
 
-function setLive(item, index) {
+function setLive(item, index, opts = {}) {
   if (!item || !item.slides.length) return;
   index = clamp(index, 0, item.slides.length - 1);
   const sameItem = UI.live && UI.live.item.key === item.key;
@@ -253,6 +357,119 @@ function setLive(item, index) {
   markStrip();
   renderPlan();
   renderModes();
+  if (!opts.auto) {
+    syncLoop();
+    logUsage(liveItem);
+    addRecent(liveItem, index);
+  }
+}
+
+// Announcement loops move on by themselves.
+function syncLoop() {
+  clearInterval(UI.loopTimer);
+  UI.loopTimer = null;
+  const L = UI.live;
+  if (!L || !L.item.loop) return;
+  const item = L.item;
+  UI.loopTimer = setInterval(() => {
+    if (!UI.live || UI.live.item !== item) { clearInterval(UI.loopTimer); return; }
+    if (UI.mode !== 'normal') return;
+    setLive(item, (UI.live.index + 1) % item.slides.length, { auto: true });
+  }, item.loop.seconds * 1000);
+}
+
+// Song usage for CCLI reports: one entry per song per day.
+function logUsage(item) {
+  if (item.type !== 'song' || !item.ref?.songId) return;
+  const song = songById(item.ref.songId);
+  if (!song) return;
+  const date = localDate();
+  if (S.usage.some((u) => u.songId === song.id && u.date === date)) return;
+  S.usage.push({ songId: song.id, title: song.title, author: song.author || '', ccli: song.ccli || '', copyright: song.copyright || '', date, at: Date.now() });
+  save('usage');
+}
+
+function favKey(src) {
+  const { id, picked, ...rest } = src;
+  return JSON.stringify(rest);
+}
+function addRecent(item, index) {
+  if (!['song', 'bible', 'media', 'presentation'].includes(item.type)) return;
+  let src = planSourceOf(item);
+  let title = item.title;
+  if (item.type === 'bible') {
+    const s = item.slides[index];
+    src = { type: 'bible', book: item.bref.book, chapter: item.bref.chapter, vStart: s.verse, vEnd: s.verseEnd };
+    title = s.label;
+  }
+  if (!src) return;
+  const key = favKey(src);
+  S.recent = [{ key, src, title, kind: item.type, at: Date.now() }, ...S.recent.filter((r) => r.key !== key)].slice(0, 40);
+  save('recent');
+}
+function isFav(item) {
+  const src = planSourceOf(item);
+  return !!src && S.favorites.some((f) => f.key === favKey(src));
+}
+function toggleFav(item = UI.open) {
+  const src = planSourceOf(item);
+  if (!src) return;
+  const key = favKey(src);
+  const i = S.favorites.findIndex((f) => f.key === key);
+  if (i >= 0) { S.favorites.splice(i, 1); toast('Removed from Starred', false, 1200); }
+  else { S.favorites.unshift({ key, src, title: item.title, kind: item.type, at: Date.now() }); toast('★ Starred — find it with Ctrl+K', false, 1600); }
+  save('favorites');
+  renderDetail();
+  if (UI.tab === 'songs' || UI.tab === 'bible') fillList();
+}
+
+// Live text size and position tweaks (Ctrl+= / Ctrl+− / Ctrl+0, Ctrl+Shift+↑/↓).
+function adjustText(dir) {
+  const L = UI.live;
+  if (!L) return;
+  const a = { scale: 1, offset: 0, ...(UI.adjust[L.item.key] || {}) };
+  if (dir === 'bigger') a.scale = Math.min(2.5, Math.round((a.scale + 0.1) * 10) / 10);
+  if (dir === 'smaller') a.scale = Math.max(0.4, Math.round((a.scale - 0.1) * 10) / 10);
+  if (dir === 'up') a.offset = Math.max(-420, a.offset - 40);
+  if (dir === 'down') a.offset = Math.min(420, a.offset + 40);
+  if (dir === 'reset') { a.scale = 1; a.offset = 0; }
+  UI.adjust[L.item.key] = a;
+  pushOutput();
+  updateLive();
+  toast(`Live text ${Math.round(a.scale * 100)}%${a.offset ? (a.offset < 0 ? ' · moved up' : ' · moved down') : ''}`, false, 900);
+}
+
+// Sermon timer shown on the stage display and phone remote.
+function timerOp(op, minutes) {
+  const t = UI.timer;
+  const now = Date.now();
+  if (op === 'toggle') op = t.running ? 'pause' : 'start';
+  if (op === 'start' && !t.running) { t.running = true; t.startedAt = now; }
+  if (op === 'pause' && t.running) { t.base += now - t.startedAt; t.running = false; }
+  if (op === 'reset') { t.running = false; t.base = 0; t.startedAt = 0; }
+  if (op === 'countdown') { t.countdown = minutes ? clamp(+minutes, 1, 300) : null; }
+  publishShow();
+  document.dispatchEvent(new CustomEvent('logos:timer'));
+}
+
+function tickerState() {
+  const t = UI.ticker;
+  return t.on && t.text ? { on: true, text: t.text, id: t.id, repeat: S.settings.tickerRepeat || 3, speed: S.settings.tickerSpeed || 'normal' } : { on: false };
+}
+function showTicker(text) {
+  text = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!text) return hideTicker();
+  UI.ticker = { on: true, text, id: Date.now() };
+  const recent = [text, ...(S.settings.tickerRecent || []).filter((x) => x !== text)].slice(0, 6);
+  S.settings.tickerRecent = recent;
+  save('settings');
+  pushOutput();
+  renderTopbar();
+}
+function hideTicker() {
+  UI.ticker = { on: false, text: UI.ticker.text, id: UI.ticker.id };
+  pushOutput();
+  renderTopbar();
 }
 
 function goLiveFromPreview() {
@@ -304,7 +521,49 @@ function pushOutput() {
   const slide = L ? L.item.slides[L.index] : null;
   let mode = UI.mode;
   if (!slide && (mode === 'normal' || mode === 'clear')) mode = 'black';
-  api.send('output:state', { key: String(outKey), slide, theme: L ? itemTheme(L.item) : null, branding: brandingForRender(), mode });
+  api.send('output:state', {
+    key: String(outKey), slide, theme: L ? itemTheme(L.item) : null, branding: brandingForRender(), mode,
+    adjust: L ? UI.adjust[L.item.key] || null : null, ticker: tickerState(), bgAudio: L?.item.loop?.music || null
+  });
+  publishShow();
+}
+
+// Summary for the phone remote, the stage display and the livestream page.
+function slideSummary(item, i) {
+  const s = item?.slides[i];
+  if (!s) return null;
+  return { title: item.title, label: s.label || '', type: s.type, kind: s.kind || item.type, text: s.type === 'text' ? s.text : '', text2: s.text2 || '', caption: s.caption || '', index: i, count: item.slides.length };
+}
+let publishTimer = null;
+function publishShow() {
+  clearTimeout(publishTimer);
+  publishTimer = setTimeout(() => {
+    const L = UI.live;
+    const plan = currentPlan();
+    let nextUp = null;
+    if (L) {
+      if (L.index < L.item.slides.length - 1) {
+        const s = L.item.slides[L.index + 1];
+        nextUp = { label: s.label || '', text: s.type === 'text' ? s.text : '' };
+      } else if (L.item.planIndex != null && plan?.items[L.item.planIndex + 1]) {
+        const ni = buildItem(plan.items[L.item.planIndex + 1], L.item.planIndex + 1);
+        const s = ni.slides[0];
+        nextUp = { label: ni.title, text: s?.type === 'text' ? s.text : '' };
+      }
+    }
+    api.send('show:state', {
+      serverTime: Date.now(),
+      church: S.settings.branding?.churchName || '',
+      mode: UI.mode,
+      live: L ? slideSummary(L.item, L.index) : null,
+      next: nextUp,
+      plan: { name: plan?.name || '', items: (plan?.items || []).map((pi, i) => { const inf = planItemInfo(pi); return { title: inf.title, code: inf.code, live: L?.item.planIndex === i }; }) },
+      timer: UI.timer,
+      stageMessage: UI.stageMessage,
+      ticker: tickerState(),
+      stream: S.settings.stream
+    });
+  }, 30);
 }
 
 function mediaCommand(cmd) {
@@ -340,7 +599,13 @@ function renderTopbar() {
     </button>
     <label class="sr-only" for="tb-theme">Theme</label>
     <select class="input" id="tb-theme" title="Theme">${UI_CHOICES.map(([v, n]) => `<option value="${v}" ${S.settings.uiTheme?.preset === v ? 'selected' : ''}>${n}</option>`).join('')}</select>
+    ${UI.ticker.on ? `<button class="btn" id="tb-ticker" style="background:var(--live);color:#fff;border-color:var(--live)" title="A scrolling message is showing — click to hide it">Message · Hide</button>` : ''}
+    <button class="btn" id="tb-tools" title="Phone remote, stage display, livestream, message, timer, imports, reports">Tools ▾</button>
     <button class="btn icon" id="tb-settings" aria-label="Settings" title="Settings (F2)">${ICON.gear}</button>`;
+  $('#tb-tools').onclick = (e) => toolsMenu(e.currentTarget);
+  $('#topbar').classList.toggle('busy-bar', UI.ticker.on);
+  const tk = $('#tb-ticker');
+  if (tk) tk.onclick = hideTicker;
   $('#tb-search').onclick = () => openPalette();
   $('#tb-church').onclick = () => openSettings();
   $('#tb-settings').onclick = () => openSettings();
@@ -414,13 +679,14 @@ function renderPlan() {
   $('#plan-add').onclick = (e) => menu(e.currentTarget, [
     { label: 'Countdown timer', run: async () => { const v = await promptBox('Countdown length', String(S.settings.defaultCountdownMinutes || 5), 'Minutes'); if (v) addToPlan({ type: 'countdown', minutes: clamp(parseInt(v, 10) || 5, 1, 180), title: 'Countdown' }); } },
     { label: 'Logo screen', run: () => addToPlan({ type: 'logo', title: 'Logo screen' }) },
-    { label: 'Blank screen', run: () => addToPlan({ type: 'blank', title: 'Blank screen' }) }
+    { label: 'Blank screen', run: () => addToPlan({ type: 'blank', title: 'Blank screen' }) },
+    { label: 'Announcement loop…', run: () => openLoopEditor() }
   ]);
   $('#plan-more').onclick = (e) => menu(e.currentTarget, [
-    { label: 'New plan', run: async () => { const n = await promptBox('New service plan', 'Service ' + new Date().toLocaleDateString()); if (n) { const p = { id: uid('plan-'), name: n, date: new Date().toISOString().slice(0, 10), items: [] }; S.plans.unshift(p); S.settings.currentPlanId = p.id; save('plans'); save('settings'); renderPlan(); } } },
-    { label: 'Duplicate this plan', run: () => { const c = currentPlan(); const p = { ...structuredClone(c), id: uid('plan-'), name: c.name + ' (copy)' }; p.items.forEach((it) => (it.id = uid('i'))); S.plans.unshift(p); S.settings.currentPlanId = p.id; save('plans'); save('settings'); renderPlan(); } },
-    { label: 'Rename this plan', run: async () => { const c = currentPlan(); const n = await promptBox('Rename plan', c.name); if (n) { c.name = n; save('plans'); renderPlan(); } } },
-    { label: 'Delete this plan', run: async () => { const c = currentPlan(); if (S.plans.length < 2) return toast('Keep at least one plan.'); if (await confirmBox(`Delete the plan “${c.name}”? Songs and media stay in the library.`)) { S.plans = S.plans.filter((p) => p !== c); S.settings.currentPlanId = S.plans[0].id; save('plans'); save('settings'); renderPlan(); } } }
+    { label: 'New plan', run: async () => { const n = await promptBox('New service plan', 'Service ' + new Date().toLocaleDateString()); if (n) { checkpoint('New plan', ['plans', 'settings']); const p = { id: uid('plan-'), name: n, date: new Date().toISOString().slice(0, 10), items: [] }; S.plans.unshift(p); S.settings.currentPlanId = p.id; save('plans'); save('settings'); renderPlan(); } } },
+    { label: 'Duplicate this plan', run: () => { checkpoint('Duplicate plan', ['plans', 'settings']); const c = currentPlan(); const p = { ...structuredClone(c), id: uid('plan-'), name: c.name + ' (copy)' }; p.items.forEach((it) => (it.id = uid('i'))); S.plans.unshift(p); S.settings.currentPlanId = p.id; save('plans'); save('settings'); renderPlan(); } },
+    { label: 'Rename this plan', run: async () => { const c = currentPlan(); const n = await promptBox('Rename plan', c.name); if (n) { checkpoint('Rename plan', ['plans']); c.name = n; save('plans'); renderPlan(); } } },
+    { label: 'Delete this plan', run: async () => { const c = currentPlan(); if (S.plans.length < 2) return toast('Keep at least one plan.'); if (await confirmBox(`Delete the plan “${c.name}”? Songs and media stay in the library. (Ctrl+Z brings it back.)`)) { checkpoint('Delete plan', ['plans', 'settings']); S.plans = S.plans.filter((p) => p !== c); S.settings.currentPlanId = S.plans[0].id; save('plans'); save('settings'); renderPlan(); } } }
   ]);
   const list = $('#plan-list');
   list.onclick = (e) => {
@@ -457,6 +723,7 @@ function renderPlan() {
     e.stopPropagation();
     const r = e.target.closest('.plan-item');
     const to = r ? +r.dataset.i : plan.items.length - 1;
+    checkpoint('Move plan item', ['plans']);
     const [moved] = plan.items.splice(dragFrom, 1);
     plan.items.splice(to, 0, moved);
     dragFrom = null;
@@ -465,6 +732,7 @@ function renderPlan() {
     renderPlan();
   };
   list.ondragend = () => { dragFrom = null; };
+  publishShow();
 }
 
 function reindexLive() {
@@ -481,6 +749,7 @@ function reindexLive() {
 
 function addToPlan(src, quiet = false) {
   const plan = currentPlan();
+  checkpoint('Add to plan', ['plans']);
   const item = { id: uid('i'), ...src };
   const selIdx = plan.items.findIndex((x) => x.id === UI.planSel);
   const at = selIdx >= 0 ? selIdx + 1 : plan.items.length;
@@ -495,12 +764,13 @@ function addToPlan(src, quiet = false) {
 
 function removePlanItem(i) {
   const plan = currentPlan();
+  checkpoint('Remove from plan', ['plans']);
   const [gone] = plan.items.splice(i, 1);
   if (UI.planSel === gone.id) UI.planSel = null;
   reindexLive();
   save('plans');
   renderPlan();
-  toast('Removed “' + planItemInfo(gone).title + '”', false, 1500);
+  toast('Removed “' + planItemInfo(gone).title + '” · Ctrl+Z to undo', false, 2200);
 }
 
 // Source record for "Add to plan" from the open item.
@@ -579,9 +849,12 @@ function updateLive() {
   const slide = L ? L.item.slides[L.index] : null;
   let mode = UI.mode;
   if (!slide && (mode === 'normal' || mode === 'clear')) mode = 'black';
-  monLive.render({ slide, theme: L ? itemTheme(L.item) : null, branding: brandingForRender(), mode, muted: true, showAudioLabel: true });
+  monLive.render({ slide, theme: L ? itemTheme(L.item) : null, branding: brandingForRender(), mode, muted: true, showAudioLabel: true, adjust: L ? UI.adjust[L.item.key] : null });
   const modeName = { black: 'Black screen', clear: 'Text hidden', logo: 'Logo screen' }[UI.mode];
-  $('#lv-cap').textContent = modeName ? modeName + (L ? ' · ' + slideCaption(L.item, L.index) : '') : L ? slideCaption(L.item, L.index) : 'Nothing on screen';
+  const adj = L ? UI.adjust[L.item.key] : null;
+  const adjText = adj && (adj.scale !== 1 || adj.offset) ? ` · text ${Math.round(adj.scale * 100)}%` : '';
+  const loopText = L?.item.loop ? ` · ↻ every ${L.item.loop.seconds}s` : '';
+  $('#lv-cap').textContent = (modeName ? modeName + (L ? ' · ' + slideCaption(L.item, L.index) : '') : L ? slideCaption(L.item, L.index) : 'Nothing on screen') + adjText + loopText;
   renderMediaBar();
 }
 
@@ -636,12 +909,14 @@ function renderList() {
   const el = $('#lib-list');
   const tab = UI.tab;
   const tools = {
-    songs: `<button class="btn sm primary" id="t-paste-song" title="Paste lyrics copied from a website or document">Paste new song</button><button class="btn sm" id="t-new-song">New song</button>`,
-    bible: `<select class="input" id="t-bible" style="height:30px;flex:1;min-width:0" title="Translation">${S.bibles.map((b) => `<option value="${esc(b.id)}" ${UI.bible?.id === b.id ? 'selected' : ''}>${esc(b.id)} — ${esc(b.name)}</option>`).join('')}</select>
-      <select class="input" id="t-scope" style="height:30px;width:110px" title="Search in"><option value="all">Whole Bible</option><option value="ot">Old Testament</option><option value="nt">New Testament</option>${BOOKS.map((b, i) => `<option value="${i}">${b}</option>`).join('')}</select>`,
+    songs: `<button class="btn sm primary" id="t-paste-song" title="Paste lyrics copied from a website or document">Paste new song</button><button class="btn sm" id="t-new-song">New song</button><button class="btn sm" id="t-import-songs" title="OpenLP, OpenSong, EasyWorship, ProPresenter, SongSelect, text files">Import…</button>
+      <span class="chips" id="t-sfilter"><button class="${UI.songFilter === 'all' ? 'on' : ''}" data-f="all">All</button><button class="${UI.songFilter === 'starred' ? 'on' : ''}" data-f="starred">★ Starred</button></span>`,
+    bible: `<select class="input" id="t-bible" style="height:30px;flex:1;min-width:0" title="Translation (shown first)">${S.bibles.map((b) => `<option value="${esc(b.id)}" ${UI.bible?.id === b.id ? 'selected' : ''}>${esc(b.id)} — ${esc(b.name)}</option>`).join('')}</select>
+      <select class="input" id="t-scope" style="height:30px;width:110px" title="Search in"><option value="all">Whole Bible</option><option value="ot">Old Testament</option><option value="nt">New Testament</option>${BOOKS.map((b, i) => `<option value="${i}">${b}</option>`).join('')}</select>
+      <select class="input" id="t-bible2" style="height:30px;width:100%" title="Second translation shown under the first"><option value="">No second translation</option>${S.bibles.map((b) => `<option value="${esc(b.id)}" ${S.settings.secondaryBibleId === b.id ? 'selected' : ''}>Also show ${esc(b.id)} — ${esc(b.name)}</option>`).join('')}</select>`,
     media: `<button class="btn sm primary" id="t-add-media">Add pictures, videos or music</button>
       <span class="chips" id="t-mfilter">${['all', 'image', 'video', 'audio'].map((f) => `<button class="${UI.mediaFilter === f ? 'on' : ''}" data-f="${f}">${{ all: 'All', image: 'Pictures', video: 'Videos', audio: 'Music' }[f]}</button>`).join('')}</span>`,
-    presentations: `<button class="btn sm primary" id="t-add-pres">Import PowerPoint / PDF</button><button class="btn sm" id="t-paste-pres" title="Paste slides or pictures you copied (Ctrl+V)">Paste</button>`,
+    presentations: `<button class="btn sm primary" id="t-add-pres">Import PowerPoint / PDF</button><button class="btn sm" id="t-paste-pres" title="Paste slides or pictures you copied (Ctrl+V)">Paste</button><button class="btn sm" id="t-sermon" title="Type your sermon outline and scriptures">New sermon notes</button>`,
     themes: `<button class="btn sm primary" id="t-new-theme">New theme</button>`
   }[tab];
   const placeholders = {
@@ -672,6 +947,12 @@ function bindListTools() {
   on('t-add-pres', importPresentationDialog);
   on('t-paste-pres', pasteFromClipboard);
   on('t-new-theme', () => newTheme());
+  on('t-import-songs', (e) => importSongsMenu(e.currentTarget));
+  on('t-sermon', () => openSermonEditor(null));
+  const sf = $('#t-sfilter');
+  if (sf) sf.onclick = (e) => { const b = e.target.closest('[data-f]'); if (b) { UI.songFilter = b.dataset.f; renderList(); } };
+  const tb2 = $('#t-bible2');
+  if (tb2) tb2.onchange = (e) => selectSecondBible(e.target.value || null);
   const tb = $('#t-bible');
   if (tb) tb.onchange = (e) => selectBible(e.target.value);
   const sc = $('#t-scope');
@@ -681,10 +962,10 @@ function bindListTools() {
 }
 
 function songFields(s) {
-  return [{ text: s.title, weight: 4 }, { text: s.author || '', weight: 1 }, { text: s.lyrics || '', weight: 1 }, { text: s.ccli || '', weight: 1 }];
+  return [{ text: s.title, weight: 4 }, { text: s.author || '', weight: 1 }, { text: s.lyrics || '', weight: 1 }, { text: s.lyrics2 || '', weight: 1 }, { text: s.ccli || '', weight: 1 }];
 }
 function presFields(p) {
-  return [{ text: p.name, weight: 4 }, { text: p.slides.map((s) => s.text || '').join('\n'), weight: 1 }];
+  return [{ text: p.name, weight: 4 }, { text: (p.slides || []).map((s) => s.text || '').join('\n') + '\n' + (p.outline || ''), weight: 1 }];
 }
 
 function fillList() {
@@ -697,13 +978,15 @@ function fillList() {
   UI.listIds = [];
   let html = '';
   if (tab === 'songs') {
-    const res = searchList([...S.songs].sort((a, b) => a.title.localeCompare(b.title)), query, songFields);
-    count.textContent = query.empty ? `${S.songs.length} songs` : `${res.length} of ${S.songs.length} songs match`;
+    const starred = new Set(S.favorites.filter((f) => f.src.type === 'song').map((f) => f.src.songId));
+    const pool = UI.songFilter === 'starred' ? S.songs.filter((s) => starred.has(s.id)) : S.songs;
+    const res = searchList([...pool].sort((a, b) => a.title.localeCompare(b.title)), query, songFields);
+    count.textContent = (UI.songFilter === 'starred' ? '★ Starred · ' : '') + (query.empty ? `${pool.length} songs` : `${res.length} of ${pool.length} songs match`);
     html = res.map(({ item: s }) => {
       UI.listIds.push(s.id);
       const titleHit = parseQuery(qs).include.every((t) => normalize(s.title).includes(t));
       const sub = !query.empty && !titleHit ? snippet(s.lyrics, query, 40) : esc(s.author || firstLine(s.lyrics));
-      return `<button class="row ${UI.sel.songs === s.id ? 'sel' : ''}" data-id="${s.id}" role="option"><span class="t">${highlight(s.title, query)}</span><span class="s">${sub}</span></button>`;
+      return `<button class="row ${UI.sel.songs === s.id ? 'sel' : ''}" data-id="${s.id}" role="option"><span class="t">${starred.has(s.id) ? '<span style="color:#E0A100">★</span>' : ''}${highlight(s.title, query)}</span><span class="s">${sub}</span></button>`;
     }).join('') || emptyNote(query.empty ? 'No songs yet. Press <b>Paste new song</b> after copying lyrics from anywhere.' : 'No songs match. Words can be partial: “gra” finds grace and great.');
   } else if (tab === 'bible') {
     html = bibleListHtml(qs, query, count);
@@ -722,7 +1005,7 @@ function fillList() {
     html = res.map(({ item: p }) => {
       UI.listIds.push(p.id);
       const textHit = !query.empty && !parseQuery(qs).include.every((t) => normalize(p.name).includes(t));
-      const sub = textHit ? snippet(p.slides.map((s) => s.text || '').join(' / '), query, 40) : `${p.slides.length} slides · ${methodName(p.method)}`;
+      const sub = textHit ? snippet(p.outline != null ? p.outline : p.slides.map((s) => s.text || '').join(' / '), query, 40) : p.outline != null ? 'Sermon notes · ' + presentationSlides(p).length + ' slides' : `${p.slides.length} slides · ${methodName(p.method)}`;
       return `<button class="row ${UI.sel.presentations === p.id ? 'sel' : ''}" data-id="${p.id}"><span class="t">${highlight(p.name, query)}</span><span class="s">${sub}</span></button>`;
     }).join('') || emptyNote(query.empty ? 'Import a PowerPoint or PDF, drag one onto this window, or copy slides in PowerPoint and press <b>Ctrl+V</b> here.' : 'No slide decks match.');
   } else if (tab === 'themes') {
@@ -742,8 +1025,26 @@ function fillList() {
   markCursor();
 }
 
+function kindName(k) {
+  return { song: 'Song', bible: 'Bible', media: 'Media', presentation: 'Slides' }[k] || k;
+}
+function tabFor(k) {
+  return { song: 'songs', bible: 'bible', media: 'media', presentation: 'presentations' }[k] || null;
+}
+function idOf(src) {
+  return src.songId || src.mediaId || src.presentationId || null;
+}
+function timeAgo(ts) {
+  const m = Math.round((Date.now() - ts) / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return m + ' min ago';
+  const h = Math.round(m / 60);
+  if (h < 24) return h + ' h ago';
+  return Math.round(h / 24) + ' days ago';
+}
+
 function methodName(m) {
-  return { powerpoint: 'exact (PowerPoint)', libreoffice: 'exact (LibreOffice)', pdf: 'PDF', text: 'text only', pasted: 'pasted', images: 'pictures' }[m] || m || '';
+  return { powerpoint: 'exact (PowerPoint)', keynote: 'exact (Keynote)', libreoffice: 'exact (LibreOffice)', pdf: 'PDF', text: 'text only', pasted: 'pasted', images: 'pictures', sermon: 'sermon notes' }[m] || m || '';
 }
 function firstLine(t) {
   return (parseSections(t || '')[0]?.lines[0]) || '';
@@ -754,14 +1055,17 @@ function emptyNote(html) {
 
 function bibleListHtml(qs, query, count) {
   if (!UI.bible) { count.textContent = ''; return emptyNote('No Bible loaded.'); }
-  const ref = qs.trim() ? parseReference(qs) : null;
+  const ref = qs.trim() ? parseReference(qs, bookNames()) : null;
   if (!qs.trim()) {
     count.textContent = 'Type a reference or any words — or pick a book';
     if (UI.bibleBook != null) {
       const b = UI.bible.books[UI.bibleBook];
       return `<div class="count"><button class="btn sm" id="bb-back">← Books</button> <b>${esc(b.name)}</b> — choose a chapter</div><div class="chips">${b.chapters.map((c, i) => `<button data-chap="${i + 1}">${i + 1}</button>`).join('')}</div>`;
     }
-    return `<div class="chips">${UI.bible.books.map((b, i) => (b.chapters.length ? `<button data-book="${i}" title="${esc(b.name)}">${esc(shortBook(b.name))}</button>` : '')).join('')}</div>`;
+    const favs = S.favorites.filter((f) => f.src.type === 'bible');
+    UI.listIds = favs.map((f) => `v:${f.src.book}:${f.src.chapter}:${f.src.vStart || 1}`);
+    const favHtml = favs.length ? `<div class="count">★ Starred passages</div>` + favs.map((f) => `<button class="row verse" data-id="v:${f.src.book}:${f.src.chapter}:${f.src.vStart || 1}"><span class="t">${esc(formatReference(UI.bible, f.src.book, f.src.chapter, f.src.vStart, f.src.vEnd))}</span><span class="s">${esc(UI.bible.books[f.src.book]?.chapters[f.src.chapter - 1]?.[(f.src.vStart || 1) - 1] || '')}</span></button>`).join('') + '<div class="count" style="margin-top:8px">Books</div>' : '';
+    return favHtml + `<div class="chips">${UI.bible.books.map((b, i) => (b.chapters.length ? `<button data-book="${i}" title="${esc(b.name)}">${esc(shortBook(b.name))}</button>` : '')).join('')}</div>`;
   }
   let html = '';
   if (ref && ref.chapter) {
@@ -857,6 +1161,7 @@ function selectListId(id) {
     openItem(buildItem({ type: 'presentation', presentationId: id }));
   } else if (tab === 'themes') {
     UI.sel.themes = id;
+    UI.themeCheckpointFor = null;
     renderDetail();
     updatePreview();
   }
@@ -883,7 +1188,7 @@ function listKeys(e) {
   } else if (e.key === 'Enter') {
     e.preventDefault();
     if (listTimer) { clearTimeout(listTimer); listTimer = null; fillList(); }
-    if (UI.tab === 'bible' && UI.cursor < 0 && UI.open?.type === 'bible' && parseReference(UI.q.bible)?.chapter) {
+    if (UI.tab === 'bible' && UI.cursor < 0 && UI.open?.type === 'bible' && parseReference(UI.q.bible, bookNames())?.chapter) {
       // typed a reference: show it
     } else if (UI.cursor < 0 && n) {
       UI.cursor = 0;
@@ -917,7 +1222,10 @@ function renderDetail() {
       <h2>${esc(it.title)}</h2><span class="sub">${esc(it.sub || '')}${it.slides.length > 1 ? ' · ' + it.slides.length + ' slides' : ''}</span>
       <span class="grow"></span>
       ${themeSelectable ? `<label class="sr-only" for="d-theme">Slide theme</label><select class="input" id="d-theme" style="height:30px" title="Slide theme for this item">${S.themes.map((t) => `<option value="${t.id}" ${itemTheme(it).id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>` : ''}
+      ${src && ['song', 'bible', 'media', 'presentation'].includes(it.type) ? `<button class="btn sm" id="d-star" title="Star it (Ctrl+D)">${isFav(it) ? '★ Starred' : '☆ Star'}</button>` : ''}
       ${it.type === 'song' ? '<button class="btn sm" id="d-edit">Edit song</button>' : ''}
+      ${it.sermon ? '<button class="btn sm" id="d-sermon">Edit notes</button>' : ''}
+      ${it.type === 'loop' && it.planIndex != null ? '<button class="btn sm" id="d-loop-edit">Edit loop</button>' : ''}
       ${it.type === 'media' && it.slides[0]?.type === 'video' ? `<label class="check small" style="min-height:30px"><input type="checkbox" id="d-loop" ${it.slides[0].loop ? 'checked' : ''}>Loop</label>` : ''}
       ${['song', 'media', 'presentation'].includes(it.type) ? '<button class="btn sm danger" id="d-del">Delete</button>' : ''}
       ${src && it.planIndex == null ? '<button class="btn sm primary" id="d-add" title="Ctrl+Enter">Add to plan</button>' : ''}
@@ -928,6 +1236,9 @@ function renderDetail() {
   const on = (id, fn) => { const b = $('#' + id); if (b) b.onclick = fn; };
   on('d-add', () => addToPlan(src));
   on('d-edit', () => openSongEditor(songById(it.ref.songId)));
+  on('d-star', () => toggleFav(it));
+  on('d-sermon', () => openSermonEditor(presById(it.ref.presentationId)));
+  on('d-loop-edit', () => openLoopEditor(currentPlan().items[it.planIndex]));
   on('d-del', () => deleteOpenItem());
   const loop = $('#d-loop');
   if (loop) loop.onchange = () => { const m = mediaById(it.ref.mediaId); if (m) { m.loop = loop.checked; save('media'); it.slides[0].loop = loop.checked; } };
@@ -937,6 +1248,7 @@ function renderDetail() {
 }
 
 function setItemTheme(it, themeId) {
+  checkpoint('Change slide theme', ['plans', 'songs', 'settings']);
   const plan = currentPlan();
   if (it.planIndex != null && it.ref?.id) {
     const pi = plan.items.find((x) => x.id === it.ref.id);
@@ -987,14 +1299,14 @@ function markStrip() {
 async function deleteOpenItem() {
   const it = UI.open;
   if (!it) return;
-  if (!(await confirmBox(`Delete “${it.title}” from the library? Service plans that use it will show it as missing.`))) return;
+  if (!(await confirmBox(`Delete “${it.title}” from the library? Service plans that use it will show it as missing. (Ctrl+Z brings it back.)`))) return;
+  checkpoint('Delete ' + it.title, ['songs', 'media', 'presentations']);
   if (it.type === 'song') { S.songs = S.songs.filter((s) => s.id !== it.ref.songId); save('songs'); }
   if (it.type === 'media') { S.media = S.media.filter((m) => m.id !== it.ref.mediaId); save('media'); }
   if (it.type === 'presentation') {
     const p = presById(it.ref.presentationId);
     S.presentations = S.presentations.filter((x) => x !== p);
     save('presentations');
-    if (p?.dir) api.invoke('presentation:deleteDir', p.dir);
   }
   UI.open = null;
   renderList();
@@ -1007,6 +1319,7 @@ async function deleteOpenItem() {
 // Theme editor (slide looks)
 function newTheme(from) {
   const base = from || themeById(S.settings.defaultSongTheme) || S.themes[0] || FALLBACK_THEME;
+  checkpoint('New theme', ['themes']);
   const t = { ...structuredClone(base), id: uid('t-'), name: from ? base.name + ' (copy)' : 'My theme', builtin: false };
   S.themes.push(t);
   save('themes');
@@ -1046,6 +1359,7 @@ function renderThemeEditor(el) {
   el.oninput = el.onchange = (e) => {
     const k = e.target.dataset.k;
     if (!k) return;
+    if (UI.themeCheckpointFor !== t.id) { checkpoint('Edit theme', ['themes']); UI.themeCheckpointFor = t.id; }
     let v = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
     if (k === 'size' || k === 'bg.dim') v = Number(v);
     if (k.startsWith('bg.')) { t.bg = { ...(t.bg || {}), [k.slice(3)]: v }; } else t[k] = v;
@@ -1061,6 +1375,7 @@ function renderThemeEditor(el) {
   $('#th-del').onclick = async () => {
     if (S.themes.length < 2) return toast('Keep at least one theme.');
     if (!(await confirmBox(`Delete the theme “${t.name}”?`))) return;
+    checkpoint('Delete theme', ['themes', 'settings']);
     S.themes = S.themes.filter((x) => x !== t);
     if (S.settings.defaultSongTheme === t.id) S.settings.defaultSongTheme = S.themes[0].id;
     if (S.settings.defaultBibleTheme === t.id) S.settings.defaultBibleTheme = S.themes[0].id;
@@ -1118,21 +1433,35 @@ function openSongEditor(song, pasted = null) {
           <label class="sr-only" for="se-lyrics">Lyrics</label>
           <textarea class="input" id="se-lyrics" placeholder="Paste lyrics here. A blank line starts a new slide. Lines like “Verse 2”, “[Chorus]” or “Bridge:” name a section.">${esc(draft.lyrics)}</textarea>
           <span class="muted small">Tip: paste lyrics straight from a website. Chord lines and website clutter are removed when you press Tidy up (it runs by itself when you paste into an empty box).</span>
+          <button class="btn sm" id="se-l2-toggle" style="align-self:flex-start">${draft.lyrics2 ? '− Hide second language' : '+ Add a second language (e.g. Yoruba, Igbo)'}</button>
+          <div id="se-l2-box" ${draft.lyrics2 ? '' : 'hidden'} style="display:flex;flex-direction:column;gap:6px">
+            <label class="small muted" for="se-lyrics2">Second language — use the same section labels (Verse 1, Chorus…). It shows under the first language on each slide.</label>
+            <textarea class="input" id="se-lyrics2" style="min-height:200px;font-family:Consolas,monospace">${esc(draft.lyrics2 || '')}</textarea>
+          </div>
         </div>
         <div style="display:flex;flex-direction:column;gap:8px;min-height:0"><b class="small muted" id="se-count">Slides</b><div class="song-preview" id="se-preview"></div></div>
       </div>
     </div>
     <footer>${guessedTitle ? '<span class="muted small">Title was guessed from the first line — check it.</span>' : ''}<span class="grow"></span><button class="btn" data-close>Cancel</button><button class="btn primary" id="se-save">Save song</button>${isNew ? '<button class="btn primary" id="se-save-add">Save and add to plan</button>' : ''}</footer>`);
   const ta = $('#se-lyrics', m.el);
+  const ta2 = $('#se-lyrics2', m.el);
   const preview = () => {
     const lines = +$('#se-lines', m.el).value;
-    const slides = sectionsToSlides(parseSections(ta.value), lines);
+    const slides = songSlides({ lyrics: ta.value, lyrics2: ta2.value }, lines);
     $('#se-count', m.el).textContent = `${slides.length} slides`;
-    $('#se-preview', m.el).innerHTML = slides.map((s) => `<div class="sp"><b>${esc(s.label.toUpperCase())}</b><div>${esc(s.text)}</div></div>`).join('') || '<div class="muted">Slides appear here as you type or paste.</div>';
+    $('#se-preview', m.el).innerHTML = slides.map((s) => `<div class="sp"><b>${esc(s.label.toUpperCase())}</b><div>${esc(s.text)}</div>${s.text2 ? `<div style="font-style:italic;opacity:.8;border-top:1px dashed var(--border);padding-top:3px">${esc(s.text2)}</div>` : ''}</div>`).join('') || '<div class="muted">Slides appear here as you type or paste.</div>';
+  };
+  ta2.addEventListener('input', preview);
+  $('#se-l2-toggle', m.el).onclick = (e) => {
+    const box = $('#se-l2-box', m.el);
+    box.hidden = !box.hidden;
+    e.currentTarget.textContent = box.hidden ? '+ Add a second language (e.g. Yoruba, Igbo)' : '− Hide second language';
+    if (!box.hidden) { if (!ta2.value.trim()) ta2.value = parseSections(ta.value).map((x) => x.label + '\n').join('\n'); ta2.focus(); }
   };
   const tidy = () => {
     const { text, meta } = cleanPasted(ta.value);
     ta.value = sectionsToText(parseSections(text));
+    if (ta2.value.trim()) ta2.value = sectionsToText(parseSections(cleanPasted(ta2.value).text));
     if (meta.ccli && !$('#se-ccli', m.el).value) $('#se-ccli', m.el).value = meta.ccli;
     if (meta.copyright && !$('#se-copy', m.el).value) $('#se-copy', m.el).value = meta.copyright;
     preview();
@@ -1154,8 +1483,10 @@ function openSongEditor(song, pasted = null) {
     const title = $('#se-title', m.el).value.trim() || firstLine(ta.value) || 'Untitled song';
     Object.assign(draft, {
       title, author: $('#se-author', m.el).value.trim(), ccli: $('#se-ccli', m.el).value.trim(), copyright: $('#se-copy', m.el).value.trim(),
-      themeId: $('#se-theme', m.el).value || null, lyrics: ta.value.trim(), updatedAt: Date.now()
+      themeId: $('#se-theme', m.el).value || null, lyrics: ta.value.trim(), lyrics2: ta2.value.trim(), updatedAt: Date.now()
     });
+    if (!parseSections(draft.lyrics2).some((x) => x.lines.length)) draft.lyrics2 = '';
+    checkpoint(isNew ? 'New song ' + title : 'Edit ' + title, ['songs', 'settings']);
     const lines = +$('#se-lines', m.el).value;
     if (lines !== S.settings.linesPerSlide) { S.settings.linesPerSlide = lines; save('settings'); }
     if (isNew) { draft.createdAt = Date.now(); S.songs.push(draft); } else { const i = S.songs.findIndex((s) => s.id === draft.id); S.songs[i] = draft; }
@@ -1198,6 +1529,7 @@ function mediaType(p) {
 function addMediaFiles(files, quiet = false) {
   let added = 0;
   let firstId = null;
+  checkpoint('Add media', ['media']);
   for (const p of files) {
     const type = mediaType(p);
     if (!type) continue;
@@ -1305,6 +1637,7 @@ async function importPresentation(file) {
   } finally {
     busy(null);
   }
+  checkpoint('Import ' + name, ['presentations']);
   S.presentations.unshift(rec);
   save('presentations');
   UI.sel.presentations = rec.id;
@@ -1316,6 +1649,7 @@ async function importPresentation(file) {
 async function addPicturesAsSlides(files) {
   const { id, dir } = await api.invoke('presentation:newDir');
   const rec = { id, name: 'Pictures ' + new Date().toLocaleString(), dir, method: 'images', slides: files.map((f) => ({ image: f, text: stripExt(baseName(f)) })) };
+  checkpoint('Add pictures as slides', ['presentations']);
   S.presentations.unshift(rec);
   save('presentations');
   UI.sel.presentations = rec.id;
@@ -1325,6 +1659,7 @@ async function addPicturesAsSlides(files) {
 
 // Pasted picture (e.g. a slide copied in PowerPoint) → added to a "Pasted slides" deck.
 async function addPastedImage(png) {
+  checkpoint('Paste slide', ['presentations']);
   let p = UI.open?.type === 'presentation' ? presById(UI.open.ref.presentationId) : null;
   if (!p || p.method !== 'pasted') {
     const { id, dir } = await api.invoke('presentation:newDir');
@@ -1345,7 +1680,7 @@ async function pasteFromClipboard() {
   if (c.files && c.files.length) return importFiles(c.files);
   if (c.image) return addPastedImage(c.image);
   if (c.text && c.text.trim().split('\n').length > 1) return openSongEditor(null, c.text);
-  if (c.text && parseReference(c.text)?.chapter) { switchTab('bible', false); UI.q.bible = c.text.trim(); renderList(); return; }
+  if (c.text && parseReference(c.text, bookNames())?.chapter) { switchTab('bible', false); UI.q.bible = c.text.trim(); renderList(); return; }
   toast('Nothing to paste. Copy slides, a picture, a file, or song lyrics first.');
 }
 
@@ -1358,7 +1693,13 @@ async function importFiles(files) {
     if (PRES_EXT.includes(e)) await importPresentation(f);
     else if (mediaType(f)) media.push(f);
     else if (e === 'txt') openSongEditor(null, await api.invoke('file:readText', f));
-    else if (e === 'xml' || e === 'json') await importBibleFile(f);
+    else if (['usr', 'pro6', 'opensong'].includes(e)) await importSongFiles([f]);
+    else if (['zip', 'usfm', 'sfm', 'usfx', 'osis', 'vpl', 'csv', 'tsv', 'json'].includes(e)) await importBibleFile(f);
+    else if (e === 'xml') {
+      // XML can be a song (OpenLyrics / OpenSong) or a whole Bible.
+      const head = (await api.invoke('file:readText', f)).slice(0, 3000);
+      if (/<song\b|<RVPresentationDocument/i.test(head)) await importSongFiles([f]); else await importBibleFile(f);
+    }
     else toast(`${baseName(f)}: this kind of file can't be imported.`, true);
   }
   if (media.length) addMediaFiles(media);
@@ -1370,6 +1711,10 @@ async function loadBibles() {
   S.bibles = await api.invoke('bible:list');
   const want = S.bibles.find((b) => b.id === S.settings.bibleId) || S.bibles[0];
   if (want) await selectBible(want.id, true);
+  const second = S.settings.secondaryBibleId && S.bibles.find((b) => b.id === S.settings.secondaryBibleId);
+  if (second) {
+    try { UI.secondBible = JSON.parse(await api.invoke('bible:load', second.file)); } catch { UI.secondBible = null; }
+  }
 }
 
 async function selectBible(id, silent = false) {
@@ -1388,7 +1733,7 @@ async function selectBible(id, silent = false) {
   if (!silent) {
     lastAutoRef = '';
     if (UI.tab === 'bible') fillList();
-    if (UI.open?.type === 'bible') openItem(buildItem(UI.open.ref), UI.previewIdx);
+    refreshAfterBibleChange();
     renderPlan();
   }
 }
@@ -1396,39 +1741,17 @@ async function selectBible(id, silent = false) {
 async function importBibleFile(file) {
   try {
     busy('Reading Bible…');
-    const text = await api.invoke('file:readText', file);
-    let bible;
-    const fallbackId = stripExt(baseName(file)).toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 12) || 'BIBLE';
-    if (/^\s*</.test(text)) {
-      const doc = new DOMParser().parseFromString(text, 'application/xml');
-      const root = doc.querySelector('XMLBIBLE');
-      if (!root) throw new Error('Only Zefania XML Bibles are supported for XML files.');
-      const books = BOOKS.map((name) => ({ name, chapters: [] }));
-      for (const b of root.querySelectorAll('BIBLEBOOK')) {
-        const n = parseInt(b.getAttribute('bnumber'), 10);
-        if (!(n >= 1 && n <= 66)) continue;
-        const chapters = [];
-        for (const c of b.querySelectorAll('CHAPTER')) {
-          const ci = parseInt(c.getAttribute('cnumber'), 10) - 1;
-          const verses = [];
-          for (const v of c.querySelectorAll('VERS')) verses[parseInt(v.getAttribute('vnumber'), 10) - 1] = v.textContent.replace(/\s+/g, ' ').trim();
-          chapters[ci] = Array.from(verses, (x) => x || '');
-        }
-        books[n - 1] = { name: b.getAttribute('bname') || BOOKS[n - 1], chapters: Array.from(chapters, (x) => x || []) };
-      }
-      bible = { id: fallbackId, name: root.getAttribute('biblename') || fallbackId, books };
-    } else {
-      const j = JSON.parse(text.replace(/^﻿/, ''));
-      if (Array.isArray(j)) bible = { id: fallbackId, name: fallbackId, books: j.map((b, i) => ({ name: b.name || BOOKS[i], chapters: b.chapters })) };
-      else if (j.books) bible = { id: j.id || fallbackId, name: j.name || fallbackId, books: j.books };
-      else throw new Error('Unknown Bible format.');
-    }
+    const res = await api.invoke('bible:readImport', file);
+    const fallbackId = stripExt(baseName(file)).replace(/[_-](usfx|usfm|vpl|osis|zefania|xml|json)$/i, '').toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 12) || 'BIBLE';
+    const { format, bible } = res.entries ? parseBibleEntries(res.entries, { id: fallbackId, name: fallbackId }) : parseBibleText(res.text, { id: fallbackId, name: fallbackId });
     busy(null);
-    const id = await promptBox('Short name for this translation', bible.id, 'Abbreviation (e.g. NIV, YOR, IGBO)');
+    const books = bible.books.filter((b) => b.chapters.length).length;
+    const id = await promptBox(`Found ${bible.verseCount.toLocaleString()} verses in ${books} books (${format.toUpperCase()}). Short name for this translation:`, bible.id, 'Abbreviation (e.g. YOR, IBO, HAU, NIV)');
     if (!id) return;
-    const name = await promptBox('Full name of this translation', bible.name, 'Name');
-    bible.id = id.toUpperCase();
+    const name = await promptBox('Full name of this translation', bible.name !== bible.id ? bible.name : '', 'Name (e.g. Bibeli Mimọ)');
+    bible.id = id.toUpperCase().replace(/[^A-Z0-9_-]/g, '');
     bible.name = name || bible.id;
+    delete bible.verseCount;
     await api.invoke('bible:saveImported', bible);
     S.bibles = await api.invoke('bible:list');
     await selectBible(bible.id);
@@ -1438,6 +1761,29 @@ async function importBibleFile(file) {
     toast('Could not import Bible: ' + e.message, true, 7000);
   } finally {
     busy(null);
+  }
+}
+
+async function selectSecondBible(id) {
+  S.settings.secondaryBibleId = id;
+  save('settings');
+  UI.secondBible = null;
+  const meta = id && S.bibles.find((b) => b.id === id);
+  if (meta) {
+    busy('Loading ' + meta.name + '…');
+    try { UI.secondBible = JSON.parse(await api.invoke('bible:load', meta.file)); } finally { busy(null); }
+  }
+  refreshAfterBibleChange();
+  toast(id ? `Bible slides now also show ${id} underneath.` : 'Second translation turned off.', false, 2000);
+}
+
+function refreshAfterBibleChange() {
+  if (UI.open && (UI.open.type === 'bible' || UI.open.sermon)) openItem(buildItem(UI.open.ref, UI.open.planIndex), UI.previewIdx);
+  if (UI.live && (UI.live.item.type === 'bible' || UI.live.item.sermon)) {
+    const it = buildItem(UI.live.item.ref, UI.live.item.planIndex);
+    UI.live = { item: { ...it, slides: it.slides.map((x) => ({ ...x })) }, index: Math.min(UI.live.index, it.slides.length - 1) };
+    pushOutput();
+    updateLive();
   }
 }
 
@@ -1457,7 +1803,7 @@ function openPalette(initial = '') {
     const query = parseQuery(qs);
     hits = [];
     if (!query.empty) {
-      const ref = parseReference(qs);
+      const ref = parseReference(qs, bookNames());
       if (ref && ref.chapter && UI.bible) {
         const r = clampReference(UI.bible, ref);
         if (r) {
@@ -1480,13 +1826,17 @@ function openPalette(initial = '') {
         if (parseQuery(qs).include.every((t) => normalize(inf.title).includes(t))) hits.push({ group: 'In this plan', title: highlight(inf.title, query), sub: esc('Item ' + (i + 1) + ' of ' + plan.name), planIndex: i, html: true });
       });
     }
+    if (query.empty) {
+      for (const f of S.favorites.slice(0, 12)) hits.push({ group: '★ Starred', title: esc(f.title), sub: esc(kindName(f.kind)), src: f.src, tab: tabFor(f.kind), sel: idOf(f.src), html: true });
+      for (const r of S.recent.slice(0, 12)) hits.push({ group: 'Recently shown', title: esc(r.title), sub: esc(kindName(r.kind) + ' · ' + timeAgo(r.at)), src: r.src, tab: tabFor(r.kind), sel: idOf(r.src), html: true });
+    }
     cur = 0;
     let lastGroup = '';
     $('#pal-res', m.el).innerHTML = hits.length ? hits.map((h, i) => {
       const g = h.group !== lastGroup ? `<div class="group">${esc(h.group)}</div>` : '';
       lastGroup = h.group;
       return g + `<div class="hit ${i === cur ? 'on' : ''}" data-i="${i}"><div class="main"><div class="t">${h.html ? h.title : esc(h.title)}</div><div class="s">${h.sub || ''}</div></div></div>`;
-    }).join('') : `<div class="empty">${query.empty ? 'Start typing. Partial words work: <b>elo</b> finds Elohim, Eloi and belong. Use quotes for exact phrases, and -word to leave words out.' : 'Nothing found.'}</div>`;
+    }).join('') : `<div class="empty">${query.empty ? 'Nothing starred or shown yet. Start typing. Partial words work: <b>elo</b> finds Elohim, Eloi and belong. Use quotes for exact phrases, and -word to leave words out.' : 'Nothing found.'}</div>`;
   };
   const choose = (i, how) => {
     const h = hits[i];
@@ -1504,14 +1854,19 @@ function openPalette(initial = '') {
     if (h.theme) { UI.sel.themes = h.theme; switchTab('themes', false); return; }
     if (how === 'add') {
       const { id, wholeChapter, picked, ...src } = h.src;
-      addToPlan(src.type === 'bible' && !picked ? { ...src, wholeChapter: true } : src);
+      const isRange = picked || (src.vStart != null && !wholeChapter);
+      addToPlan(src.type === 'bible' && !isRange ? { ...src, wholeChapter: true } : src);
       return;
     }
     if (h.tab && UI.tab !== h.tab) { UI.tab = h.tab; renderTabs(); renderList(); }
     if (h.sel) UI.sel[h.tab] = h.sel;
     let item;
     if (h.verse) item = bibleOpenVerse(h.verse.b, h.verse.c, h.verse.v);
-    else { item = buildItem(h.src); openItem(item); }
+    else {
+      const src = h.src.type === 'bible' && !h.src.wholeChapter ? bibleSrc({ book: h.src.book, chapter: h.src.chapter, vStart: h.src.vStart, vEnd: h.src.vEnd }) : h.src;
+      item = buildItem(src);
+      openItem(item);
+    }
     fillList();
     if (how === 'live') setLive(UI.open, UI.previewIdx);
   };
@@ -1575,7 +1930,8 @@ async function openSettings() {
       </div>
       <div class="settings-section"><h3>Bibles</h3>
         <div style="display:flex;flex-direction:column;gap:6px">${S.bibles.map((x) => `<div style="display:flex;align-items:center;gap:10px"><b style="width:70px">${esc(x.id)}</b><span style="flex:1">${esc(x.name)}${x.builtin ? ' <span class="muted small">(built in, public domain)</span>' : ''}</span>${x.builtin ? '' : `<button class="btn sm danger" data-rmbible="${esc(x.file)}">Remove</button>`}</div>`).join('')}</div>
-        <span style="display:flex;gap:8px;align-items:center"><button class="btn" id="st-addbible">Add a Bible…</button><span class="muted small">Zefania XML or Logos JSON files. Only add translations you are licensed to use.</span></span>
+        <label class="field"><span>Second translation under each verse</span><select class="input" id="st-bible2"><option value="">None</option>${S.bibles.map((x) => `<option value="${esc(x.id)}" ${S.settings.secondaryBibleId === x.id ? 'selected' : ''}>${esc(x.id)} — ${esc(x.name)}</option>`).join('')}</select></label>
+        <span style="display:flex;gap:8px;align-items:center"><button class="btn" id="st-addbible">Add a Bible…</button><span class="muted small">eBible.org downloads (USFX, USFM or VPL .zip — no need to unzip), OSIS, Zefania, OpenSong XML, CSV or JSON. Only add translations you are licensed to use.</span></span>
       </div>
       <div class="settings-section"><h3>Appearance</h3>
         <label class="field"><span>Theme</span><select class="input" id="st-ui">${UI_CHOICES.map(([v, n]) => `<option value="${v}" ${st.uiTheme?.preset === v ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
@@ -1596,8 +1952,20 @@ async function openSettings() {
           <span><kbd>Ctrl</kbd>+<kbd>V</kbd></span><span>Paste lyrics (new song), a copied slide/picture, or copied files</span>
           <span><kbd>Ctrl</kbd>+<kbd>N</kbd></span><span>New song</span>
           <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd></span><span>Add the selected thing to the plan</span>
+          <span><kbd>Ctrl</kbd>+<kbd>=</kbd> / <kbd>Ctrl</kbd>+<kbd>−</kbd> / <kbd>Ctrl</kbd>+<kbd>0</kbd></span><span>Make the live text bigger / smaller / back to normal</span>
+          <span><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd></span><span>Move the live text up or down</span>
+          <span><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></span><span>Undo / redo library and plan changes</span>
+          <span><kbd>Ctrl</kbd>+<kbd>D</kbd></span><span>Star the selected song, passage, file or deck</span>
+          <span><kbd>M</kbd></span><span>Scrolling message on the screen</span>
+          <span><kbd>T</kbd></span><span>Start / pause the sermon timer</span>
+          <span><kbd>${esc(shortcutLabel(S.settings.quickShortcut))}</kbd></span><span>Instant scripture box — works even when Logos is in the background</span>
           <span><kbd>F2</kbd></span><span>Settings</span>
         </div>
+      </div>
+      <div class="settings-section"><h3>Updates</h3>
+        <label class="check"><input type="checkbox" id="st-upd" ${S.settings.checkUpdates !== false ? 'checked' : ''}>Tell me when a new version of Logos is available</label>
+        <span class="muted small">Logos never updates itself. You decide if and when to download a new version.</span>
+        <span><button class="btn" id="st-upd-now">Check now</button></span>
       </div>
       <div class="settings-section"><h3>Data</h3>
         <span class="muted small">Your songs, plans and settings are saved in: ${esc(S.info.dataDir || '')}. A backup copy is made each day (last 14 days kept).</span>
@@ -1639,6 +2007,9 @@ async function openSettings() {
     openSettings();
   }));
   $('#st-data', el).onclick = () => api.invoke('shell:openPath', S.info.dataDir);
+  $('#st-bible2', el).onchange = (e) => selectSecondBible(e.target.value || null);
+  $('#st-upd', el).onchange = (e) => { S.settings.checkUpdates = e.target.checked; save('settings'); };
+  $('#st-upd-now', el).onclick = () => checkUpdatesNow();
 }
 
 function refreshOpen() {
@@ -1663,6 +2034,14 @@ function handleKey(e) {
   if (isTyping(e)) return;
   if (ctrl && k.toLowerCase() === 'v') { e.preventDefault?.(); pasteFromClipboard(); return; }
   if (ctrl && k === 'Enter') { const src = planSourceOf(UI.open); if (src) addToPlan(src); return; }
+  if (ctrl && !e.shiftKey && k.toLowerCase() === 'z') { e.preventDefault?.(); undo(); return; }
+  if (ctrl && (k.toLowerCase() === 'y' || (e.shiftKey && k.toLowerCase() === 'z'))) { e.preventDefault?.(); redo(); return; }
+  if (ctrl && k.toLowerCase() === 'd') { e.preventDefault?.(); toggleFav(); return; }
+  if (ctrl && (k === '=' || k === '+')) { e.preventDefault?.(); adjustText('bigger'); return; }
+  if (ctrl && (k === '-' || k === '_')) { e.preventDefault?.(); adjustText('smaller'); return; }
+  if (ctrl && k === '0') { e.preventDefault?.(); adjustText('reset'); return; }
+  if (ctrl && e.shiftKey && k === 'ArrowUp') { e.preventDefault?.(); adjustText('up'); return; }
+  if (ctrl && e.shiftKey && k === 'ArrowDown') { e.preventDefault?.(); adjustText('down'); return; }
   if (ctrl || e.altKey) return;
   const media = liveIsMedia();
   switch (k) {
@@ -1693,6 +2072,8 @@ function handleKey(e) {
   if (lower === 'c') return setMode('clear');
   if (lower === 'l') return setMode('logo');
   if (lower === 'k' && media) return mediaCommand({ action: 'toggle' });
+  if (lower === 'm') return openTicker();
+  if (lower === 't') { timerOp('toggle'); toast(UI.timer.running ? 'Sermon timer started' : 'Sermon timer paused', false, 1000); return; }
   if (/^[0-9]$/.test(k)) {
     UI.digits += k;
     clearTimeout(UI.digitTimer);
@@ -1735,6 +2116,514 @@ function bindDropAndPaste() {
 }
 
 // ---------------------------------------------------------------------------
+// Tools menu and the panels behind it
+function shortcutLabel(acc) {
+  const mac = S.info.platform === 'darwin';
+  return String(acc || 'CommandOrControl+Alt+B').replace('CommandOrControl', mac ? 'Cmd' : 'Ctrl').replace('Alt', mac ? 'Option' : 'Alt').replace(/\+/g, '+');
+}
+
+function toolsMenu(anchor) {
+  menu(anchor, [
+    { label: 'Phone remote…', hint: 'QR code', run: openRemote },
+    { label: 'Stage display & sermon timer…', run: openStage },
+    { label: 'Livestream output (OBS)…', run: openStream },
+    { label: 'Scrolling message…', hint: 'M', run: openTicker },
+    { label: 'Instant scripture box', hint: shortcutLabel(S.settings.quickShortcut), run: () => api.invoke('quick:show') },
+    { label: 'Import songs…', run: () => importSongsMenu(anchor) },
+    { label: 'Song usage report (CCLI)…', run: openUsageReport },
+    { label: 'Undo', hint: 'Ctrl+Z', run: undo },
+    { label: 'Check for updates…', run: checkUpdatesNow },
+    { label: 'Settings', hint: 'F2', run: openSettings }
+  ]);
+}
+
+function displayOptions(current, { off = 'Off', window = 'A normal window' } = {}) {
+  const d = S.displays || { displays: [] };
+  return `<option value="">${esc(off)}</option>${d.displays.map((x) => `<option value="${x.id}" ${String(current) === x.id ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}<option value="window" ${current === 'window' ? 'selected' : ''}>${esc(window)}</option>`;
+}
+
+function copyText(text) {
+  navigator.clipboard?.writeText(text).then(() => toast('Copied', false, 1000)).catch(() => {});
+}
+
+// Phone remote
+async function openRemote() {
+  let info = await api.invoke('server:info');
+  const m = modal(`<header><h2>Phone remote</h2><button class="btn" data-close>Done</button></header><div class="body" id="rm-body"></div>`);
+  m.el.style.width = 'min(720px,100%)';
+  const draw = () => {
+    $('#rm-body', m.el).innerHTML = `
+      <label class="check"><input type="checkbox" id="rm-on" ${info.enabled ? 'checked' : ''}>Allow phones and tablets on this Wi-Fi to connect</label>
+      ${info.enabled ? `
+      <div style="display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap">
+        ${info.qr ? `<img src="${info.qr}" alt="QR code for the phone remote" style="width:220px;height:220px;border-radius:12px;background:#fff;padding:8px">` : ''}
+        <div style="display:flex;flex-direction:column;gap:10px;flex:1;min-width:240px">
+          <div><b>1.</b> Connect the phone to the same Wi-Fi as this computer.</div>
+          <div><b>2.</b> Scan the QR code with the phone camera, or open:</div>
+          <div style="display:flex;gap:6px"><input class="input" readonly value="${esc(info.remoteUrl)}" style="flex:1"><button class="btn" id="rm-copy">Copy</button></div>
+          <div><b>PIN:</b> <span style="font-size:22px;font-weight:800;letter-spacing:0.15em">${esc(info.pin)}</span> <button class="btn sm" id="rm-pin">New PIN</button></div>
+          <div class="muted small">The phone can move slides, black the screen, pick plan items, search songs and verses, change text size, run the sermon timer and send messages. ${info.clients} device(s) connected now.</div>
+          <div class="muted small">Windows may ask whether Logos can use the network — choose <b>Private networks</b> and Allow. Other addresses for this computer: ${esc(info.addresses.slice(1).join(', ') || 'none')}.</div>
+        </div>
+      </div>` : '<p class="muted">When switched on, the phone remote, tablet stage displays and other computers can reach Logos over the church Wi-Fi. Changing anything needs the PIN.</p>'}`;
+    $('#rm-on', m.el).onchange = async (e) => { info = await api.invoke('server:setEnabled', e.target.checked); S.settings.remoteEnabled = e.target.checked; draw(); };
+    const c = $('#rm-copy', m.el);
+    if (c) c.onclick = () => copyText(info.remoteUrl);
+    const p = $('#rm-pin', m.el);
+    if (p) p.onclick = async () => { info = await api.invoke('server:newPin'); S.settings.remotePin = info.pin; draw(); };
+  };
+  draw();
+}
+
+// Stage display and sermon timer
+async function openStage() {
+  const info = await api.invoke('server:info');
+  const m = modal(`<header><h2>Stage display & sermon timer</h2><button class="btn" data-close>Done</button></header>
+    <div class="body">
+      <div class="settings-section"><h3>Stage display</h3>
+        <span class="muted small">A screen facing the singers or preacher: current and next slide, the time, the sermon timer and your messages.</span>
+        <label class="field"><span>Show the stage display on</span><select class="input" id="sg-disp">${displayOptions(S.settings.stageDisplayId)}</select></label>
+        <span class="muted small">On a tablet or phone instead: switch on the phone remote (Tools → Phone remote) and open <b>${esc(info.stageUrl)}</b> <button class="btn sm" id="sg-copy">Copy</button></span>
+      </div>
+      <div class="settings-section"><h3>Sermon timer</h3>
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+          <span id="sg-time" style="font-size:40px;font-weight:800;font-variant-numeric:tabular-nums;min-width:150px">00:00</span>
+          <button class="btn primary" id="sg-toggle"></button><button class="btn" id="sg-reset">Reset</button>
+          <label class="field" style="width:220px"><span>Type</span><select class="input" id="sg-kind"><option value="">Count up</option>${[5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60].map((n) => `<option value="${n}" ${UI.timer.countdown === n ? 'selected' : ''}>Count down ${n} minutes</option>`).join('')}</select></label>
+        </div>
+        <span class="muted small">Shortcut: <kbd>T</kbd> starts and pauses. Counting down turns amber in the last 2 minutes and red when time is up.</span>
+      </div>
+      <div class="settings-section"><h3>Message to the stage</h3>
+        <span class="muted small">Only the stage display shows this — the congregation doesn't see it.</span>
+        <div style="display:flex;gap:8px"><input class="input" id="sg-msg" style="flex:1" placeholder="e.g. 5 minutes left · Please wrap up" value="${esc(UI.stageMessage)}"><button class="btn primary" id="sg-send">Send</button><button class="btn" id="sg-clear">Clear</button></div>
+        <div class="chips">${['5 minutes left', 'Please wrap up', 'Slow down', 'Repeat the chorus', 'Altar call next'].map((t) => `<button data-q="${esc(t)}">${esc(t)}</button>`).join('')}</div>
+      </div>
+    </div>`, { onClose: () => clearInterval(tick) });
+  m.el.style.width = 'min(760px,100%)';
+  const el = m.el;
+  const draw = () => {
+    const t = UI.timer;
+    const ms = (t.base || 0) + (t.running ? Date.now() - t.startedAt : 0);
+    const show = t.countdown ? t.countdown * 60000 - ms : ms;
+    const sec = Math.floor(Math.abs(show) / 1000);
+    $('#sg-time', el).textContent = (show < 0 ? '−' : '') + String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0');
+    $('#sg-toggle', el).textContent = t.running ? '❚❚ Pause' : '▶ Start';
+  };
+  const tick = setInterval(draw, 250);
+  draw();
+  document.addEventListener('logos:timer', draw);
+  $('#sg-disp', el).onchange = async (e) => { S.settings.stageDisplayId = e.target.value || null; S.displays = await api.invoke('stage:setDisplay', S.settings.stageDisplayId); };
+  $('#sg-copy', el).onclick = () => copyText(info.stageUrl);
+  $('#sg-toggle', el).onclick = () => { timerOp('toggle'); draw(); };
+  $('#sg-reset', el).onclick = () => { timerOp('reset'); draw(); };
+  $('#sg-kind', el).onchange = (e) => { timerOp('countdown', e.target.value ? +e.target.value : null); draw(); };
+  const send = (text) => { UI.stageMessage = text; publishShow(); toast(text ? 'Sent to stage' : 'Stage message cleared', false, 1000); };
+  $('#sg-send', el).onclick = () => send($('#sg-msg', el).value.trim());
+  $('#sg-msg', el).onkeydown = (e) => { if (e.key === 'Enter') send(e.target.value.trim()); };
+  $('#sg-clear', el).onclick = () => { $('#sg-msg', el).value = ''; send(''); };
+  $$('[data-q]', el).forEach((b) => (b.onclick = () => { $('#sg-msg', el).value = b.dataset.q; send(b.dataset.q); }));
+}
+
+// Livestream lower thirds
+async function openStream() {
+  const info = await api.invoke('server:info');
+  const st = S.settings.stream;
+  const m = modal(`<header><h2>Livestream output</h2><button class="btn" data-close>Done</button></header>
+    <div class="body">
+      <div class="settings-section"><h3>In OBS or vMix (best)</h3>
+        <span>Add a <b>Browser source</b> with this address, size 1920 × 1080. The background is transparent, so lyrics and verses appear as a band over your camera.</span>
+        <div style="display:flex;gap:6px"><input class="input" readonly value="${esc(info.streamUrl)}" style="flex:1"><button class="btn" id="ls-copy">Copy</button></div>
+        <span class="muted small">OBS on another computer? Switch on Tools → Phone remote, then use this computer's address: http://${esc(info.addresses[0] || '…')}:${info.port}/stream</span>
+      </div>
+      <div class="settings-section"><h3>Or as a window to capture</h3>
+        <label class="field"><span>Show the livestream output on</span><select class="input" id="ls-disp">${displayOptions(S.settings.streamDisplayId)}</select></label>
+        <label class="field" style="max-width:280px"><span>Key colour behind the band (for chroma key)</span><span class="color-row"><input type="color" data-k="background" value="${esc(st.background)}"></span></label>
+      </div>
+      <div class="settings-section"><h3>Look</h3>
+        <div class="grid4">
+          <label class="field"><span>Position</span><select class="input" data-k="position"><option value="bottom">Bottom</option><option value="top">Top</option></select></label>
+          <label class="field"><span>Text size (${st.size}px)</span><input type="range" min="28" max="90" step="2" data-k="size" value="${st.size}"></label>
+          <label class="field"><span>Text colour</span><span class="color-row"><input type="color" data-k="color" value="${esc(st.color)}"></span></label>
+          <label class="field"><span>Band colour</span><span class="color-row"><input type="color" data-k="band" value="${esc(st.band)}"></span></label>
+          <label class="field"><span>Band see-through (${Math.round((1 - st.bandOpacity) * 100)}%)</span><input type="range" min="0" max="1" step="0.05" data-k="bandOpacity" value="${st.bandOpacity}"></label>
+          <label class="check"><input type="checkbox" data-k="showSongs" ${st.showSongs !== false ? 'checked' : ''}>Songs</label>
+          <label class="check"><input type="checkbox" data-k="showBible" ${st.showBible !== false ? 'checked' : ''}>Bible verses</label>
+          <label class="check"><input type="checkbox" data-k="showReference" ${st.showReference !== false ? 'checked' : ''}>Bible reference</label>
+        </div>
+        <span class="muted small">Pictures, videos, black and logo screens are never sent to the stream — only song and Bible text.</span>
+      </div>
+    </div>`);
+  m.el.style.width = 'min(820px,100%)';
+  const el = m.el;
+  $('[data-k="position"]', el).value = st.position || 'bottom';
+  $('#ls-copy', el).onclick = () => copyText(info.streamUrl);
+  $('#ls-disp', el).onchange = async (e) => { S.settings.streamDisplayId = e.target.value || null; S.displays = await api.invoke('stream:setDisplay', S.settings.streamDisplayId); };
+  el.oninput = el.onchange = (e) => {
+    const k = e.target.dataset.k;
+    if (!k) return;
+    let v = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+    if (k === 'size' || k === 'bandOpacity') v = Number(v);
+    S.settings.stream = { ...S.settings.stream, [k]: v };
+    save('settings');
+    publishShow();
+    if (k === 'size') e.target.previousElementSibling.textContent = `Text size (${v}px)`;
+    if (k === 'bandOpacity') e.target.previousElementSibling.textContent = `Band see-through (${Math.round((1 - v) * 100)}%)`;
+  };
+}
+
+// Scrolling message ("ticker")
+function openTicker() {
+  const recent = S.settings.tickerRecent || [];
+  const m = modal(`<header><h2>Scrolling message</h2><span class="muted small">Shows over everything on the projector</span></header>
+    <div class="body">
+      <textarea class="input" id="tk-text" rows="3" placeholder="e.g. Parent of child #12, please come to the children's church">${esc(UI.ticker.on ? UI.ticker.text : '')}</textarea>
+      ${recent.length ? `<div class="chips">${recent.map((t, i) => `<button data-r="${i}" title="${esc(t)}">${esc(t.length > 50 ? t.slice(0, 48) + '…' : t)}</button>`).join('')}</div>` : ''}
+      <div class="grid2">
+        <label class="field"><span>Scroll it</span><select class="input" id="tk-rep">${[[1, 'Once'], [2, '2 times'], [3, '3 times'], [5, '5 times'], [999, 'Until I hide it']].map(([v, n]) => `<option value="${v}" ${(S.settings.tickerRepeat || 3) === v ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+        <label class="field"><span>Speed</span><select class="input" id="tk-speed">${['slow', 'normal', 'fast'].map((v) => `<option value="${v}" ${(S.settings.tickerSpeed || 'normal') === v ? 'selected' : ''}>${v[0].toUpperCase() + v.slice(1)}</option>`).join('')}</select></label>
+      </div>
+    </div>
+    <footer><span class="muted small">Enter shows it · Esc closes</span><span class="grow"></span>${UI.ticker.on ? '<button class="btn" id="tk-hide">Hide now</button>' : ''}<button class="btn" data-close>Cancel</button><button class="btn primary" id="tk-show">Show on screen</button></footer>`);
+  m.el.style.width = 'min(640px,100%)';
+  const el = m.el;
+  const ta = $('#tk-text', el);
+  ta.focus();
+  const showIt = () => {
+    S.settings.tickerRepeat = +$('#tk-rep', el).value;
+    S.settings.tickerSpeed = $('#tk-speed', el).value;
+    showTicker(ta.value);
+    m.close();
+  };
+  $('#tk-show', el).onclick = showIt;
+  ta.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); showIt(); } };
+  const h = $('#tk-hide', el);
+  if (h) h.onclick = () => { hideTicker(); m.close(); };
+  $$('[data-r]', el).forEach((b) => (b.onclick = () => { ta.value = recent[+b.dataset.r]; ta.focus(); }));
+}
+
+// Announcement loop (plan item)
+function openLoopEditor(existing = null) {
+  const src = existing || { type: 'loop', title: 'Announcements', seconds: 8, presentationId: S.presentations[0]?.id || null, mediaIds: [], musicId: null };
+  const pics = S.media.filter((x) => x.type === 'image');
+  const music = S.media.filter((x) => x.type === 'audio');
+  const m = modal(`<header><h2>${existing ? 'Edit' : 'New'} announcement loop</h2></header>
+    <div class="body">
+      <div class="grid2">
+        <label class="field"><span>Name</span><input class="input" id="lp-title" value="${esc(src.title || 'Announcements')}"></label>
+        <label class="field"><span>Seconds per slide</span><input class="input" type="number" min="2" max="600" id="lp-sec" value="${src.seconds || 8}"></label>
+        <label class="field"><span>Slides from a deck</span><select class="input" id="lp-deck"><option value="">None</option>${S.presentations.map((p) => `<option value="${p.id}" ${src.presentationId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+        <label class="field"><span>Background music</span><select class="input" id="lp-music"><option value="">None</option>${music.map((x) => `<option value="${x.id}" ${src.musicId === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
+      </div>
+      <div class="field"><span>Pictures from Media</span>
+        ${pics.length ? `<div class="media-grid" style="grid-template-columns:repeat(5,minmax(0,1fr));max-height:260px;overflow:auto">${pics.map((x) => `<label class="media-tile ${src.mediaIds?.includes(x.id) ? 'sel' : ''}" style="cursor:pointer"><div class="pic"><img src="${fileUrl(x.path)}" alt=""></div><div class="nm"><input type="checkbox" data-pic="${x.id}" ${src.mediaIds?.includes(x.id) ? 'checked' : ''}> ${esc(x.name)}</div></label>`).join('')}</div>` : '<span class="muted small">No pictures in Media yet. Add some in the Media tab, or pick a deck above.</span>'}
+      </div>
+      <span class="muted small">When the loop is live it moves on by itself and starts again at the end. The music keeps playing until something else goes live. Arrow keys still work.</span>
+    </div>
+    <footer><span class="grow"></span><button class="btn" data-close>Cancel</button><button class="btn primary" id="lp-save">${existing ? 'Save' : 'Add to plan'}</button></footer>`);
+  m.el.style.width = 'min(860px,100%)';
+  const el = m.el;
+  $$('[data-pic]', el).forEach((c) => (c.onchange = () => c.closest('.media-tile').classList.toggle('sel', c.checked)));
+  $('#lp-save', el).onclick = () => {
+    const data = {
+      type: 'loop', title: $('#lp-title', el).value.trim() || 'Announcements', seconds: clamp(+$('#lp-sec', el).value || 8, 2, 600),
+      presentationId: $('#lp-deck', el).value || null, musicId: $('#lp-music', el).value || null,
+      mediaIds: $$('[data-pic]', el).filter((c) => c.checked).map((c) => c.dataset.pic)
+    };
+    m.close();
+    if (existing) {
+      checkpoint('Edit loop', ['plans']);
+      Object.assign(existing, data);
+      save('plans');
+      renderPlan();
+      const plan = currentPlan();
+      const i = plan.items.indexOf(existing);
+      if (i >= 0) openItem(buildItem(existing, i));
+      if (UI.live?.item.ref?.id === existing.id) { const it = buildItem(existing, i); setLive(it, 0); }
+    } else addToPlan(data);
+  };
+}
+
+// Sermon notes → slides
+function openSermonEditor(rec) {
+  const isNew = !rec;
+  const draft = rec ? { ...rec } : { id: null, name: 'Sermon ' + new Date().toLocaleDateString(), outline: '# Title of the message\nSpeaker name\n\nJohn 3:16-17\n\n- First point\n- Second point\n\nRomans 8:28\n\n# Closing thought' };
+  const m = modal(`<header><h2>${isNew ? 'New' : 'Edit'} sermon notes</h2><span class="muted small">Ctrl+S saves</span></header>
+    <div class="body">
+      <label class="field"><span>Name</span><input class="input" id="sn-name" value="${esc(draft.name)}"></label>
+      <div class="song-edit">
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <textarea class="input" id="sn-text" style="min-height:380px">${esc(draft.outline)}</textarea>
+          <span class="muted small">A blank line starts a new slide. A line that is only a Bible reference (e.g. <b>Romans 8:28-30</b>) becomes the verses. Start a line with <b>#</b> for a heading and <b>-</b> for a bullet point.</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;min-height:0"><b class="small muted" id="sn-count"></b><div class="song-preview" id="sn-preview"></div></div>
+      </div>
+    </div>
+    <footer><span class="grow"></span><button class="btn" data-close>Cancel</button><button class="btn primary" id="sn-save">Save</button>${isNew ? '<button class="btn primary" id="sn-save-add">Save and add to plan</button>' : ''}</footer>`);
+  const el = m.el;
+  const ta = $('#sn-text', el);
+  const preview = () => {
+    const slides = sermonSlides(ta.value);
+    $('#sn-count', el).textContent = `${slides.length} slides`;
+    $('#sn-preview', el).innerHTML = slides.map((x) => `<div class="sp"><b>${esc((x.caption || x.label || '').toUpperCase())}</b><div>${esc(x.text)}</div></div>`).join('');
+  };
+  ta.oninput = preview;
+  preview();
+  const doSave = async (andAdd) => {
+    checkpoint(isNew ? 'New sermon notes' : 'Edit sermon notes', ['presentations']);
+    let p = rec;
+    if (isNew) {
+      const { id, dir } = await api.invoke('presentation:newDir');
+      p = { id, dir, method: 'sermon', slides: [], name: '', outline: '' };
+      S.presentations.unshift(p);
+    }
+    p.name = $('#sn-name', el).value.trim() || 'Sermon';
+    p.outline = ta.value;
+    save('presentations');
+    m.close();
+    UI.sel.presentations = p.id;
+    if (UI.tab !== 'presentations') switchTab('presentations', false); else fillList();
+    const item = buildItem({ type: 'presentation', presentationId: p.id });
+    openItem(item);
+    if (UI.live?.item.key === item.key) { UI.live.item = { ...item, slides: item.slides.map((x) => ({ ...x })) }; UI.live.index = Math.min(UI.live.index, item.slides.length - 1); pushOutput(); updateLive(); }
+    if (andAdd) addToPlan({ type: 'presentation', presentationId: p.id });
+  };
+  $('#sn-save', el).onclick = () => doSave(false);
+  const sa = $('#sn-save-add', el);
+  if (sa) sa.onclick = () => doSave(true);
+  el.addEventListener('keydown', (e) => { if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); doSave(false); } });
+  ta.focus();
+}
+
+// Song imports from other software
+function importSongsMenu(anchor) {
+  menu(anchor, [
+    { label: 'Song files…', hint: 'OpenLP, OpenSong, ProPresenter 6, SongSelect, .txt', run: async () => {
+      const files = await api.invoke('dialog:open', { properties: ['openFile', 'multiSelections'], filters: [{ name: 'Song files', extensions: ['xml', 'usr', 'pro6', 'txt', '*'] }] });
+      if (files.length) importSongFiles(files);
+    } },
+    { label: 'A folder of songs…', hint: 'every song file inside', run: async () => {
+      const dirs = await api.invoke('dialog:open', { properties: ['openDirectory'] });
+      if (!dirs.length) return;
+      busy('Reading songs…');
+      try { addImportedSongs((await api.invoke('songs:readFolder', dirs[0])).songs); } catch (e) { toast('Import failed: ' + e.message, true); } finally { busy(null); }
+    } },
+    { label: 'EasyWorship 6 / 7 songs…', hint: 'choose the Data folder', run: async () => {
+      const dirs = await api.invoke('dialog:open', { properties: ['openDirectory'], title: 'Choose the EasyWorship Data folder (Documents\\Softouch\\EasyWorship\\Default\\Databases\\Data)' });
+      if (!dirs.length) return;
+      busy('Reading EasyWorship songs…');
+      try { addImportedSongs((await api.invoke('songs:readEasyWorship', dirs[0])).songs); } catch (e) { toast(e.message, true, 9000); } finally { busy(null); }
+    } }
+  ]);
+}
+
+async function importSongFiles(files) {
+  busy('Reading songs…');
+  try {
+    const { songs, errors } = await api.invoke('songs:readFiles', files);
+    addImportedSongs(songs);
+    if (errors.length) toast(`Not recognised as songs: ${errors.slice(0, 5).join(', ')}${errors.length > 5 ? '…' : ''}`, true, 6000);
+  } finally {
+    busy(null);
+  }
+}
+
+function addImportedSongs(list) {
+  if (!list.length) return toast('No songs found there.', true);
+  checkpoint('Import songs', ['songs']);
+  const have = new Set(S.songs.map((s) => normalize(s.title)));
+  let added = 0;
+  let skipped = 0;
+  let firstId = null;
+  for (const x of list) {
+    let lyrics = x.lyrics;
+    let meta = {};
+    if (x.plain != null) {
+      const c = cleanPasted(x.plain);
+      lyrics = c.text;
+      meta = c.meta;
+    }
+    lyrics = sectionsToText(parseSections(lyrics || ''));
+    if (!lyrics.trim()) { skipped++; continue; }
+    const title = (x.title || firstLine(lyrics) || 'Untitled').trim();
+    if (have.has(normalize(title))) { skipped++; continue; }
+    have.add(normalize(title));
+    const song = { id: uid('s-'), title, author: x.author || '', copyright: x.copyright || meta.copyright || '', ccli: String(x.ccli || meta.ccli || ''), lyrics, lyrics2: '', themeId: null, createdAt: Date.now(), updatedAt: Date.now() };
+    S.songs.push(song);
+    firstId = firstId || song.id;
+    added++;
+  }
+  save('songs');
+  if (UI.tab !== 'songs') switchTab('songs', false); else fillList();
+  if (firstId) { UI.sel.songs = firstId; openItem(buildItem({ type: 'song', songId: firstId })); fillList(); }
+  toast(`Imported ${added} song${added === 1 ? '' : 's'}${skipped ? ` · ${skipped} skipped (already in Logos or empty)` : ''}. Ctrl+Z undoes this.`, false, 5000);
+}
+
+// Song usage report for CCLI
+function openUsageReport() {
+  const today = new Date();
+  const iso = localDate;
+  const ranges = {
+    month: [iso(new Date(today.getFullYear(), today.getMonth(), 1)), iso(today)],
+    last: [iso(new Date(today.getFullYear(), today.getMonth() - 1, 1)), iso(new Date(today.getFullYear(), today.getMonth(), 0))],
+    six: [iso(new Date(today.getFullYear(), today.getMonth() - 5, 1)), iso(today)],
+    year: [iso(new Date(today.getFullYear(), 0, 1)), iso(today)],
+    all: ['2000-01-01', iso(today)]
+  };
+  const m = modal(`<header><h2>Song usage report</h2><span class="muted small">For CCLI reporting · one count per song per day</span></header>
+    <div class="body">
+      <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
+        <label class="field"><span>Period</span><select class="input" id="ur-range"><option value="month">This month</option><option value="last">Last month</option><option value="six">Last 6 months</option><option value="year">This year</option><option value="all">Everything</option><option value="custom">Choose dates…</option></select></label>
+        <label class="field"><span>From</span><input class="input" type="date" id="ur-from"></label>
+        <label class="field"><span>To</span><input class="input" type="date" id="ur-to"></label>
+      </div>
+      <div id="ur-table" style="overflow:auto;max-height:50vh"></div>
+    </div>
+    <footer><button class="btn danger" id="ur-clear">Clear log…</button><span class="grow"></span><button class="btn" data-close>Close</button><button class="btn primary" id="ur-csv">Save as CSV</button></footer>`);
+  m.el.style.width = 'min(900px,100%)';
+  const el = m.el;
+  let rows = [];
+  const draw = () => {
+    const from = $('#ur-from', el).value;
+    const to = $('#ur-to', el).value;
+    const byId = new Map();
+    for (const u of S.usage) {
+      if (u.date < from || u.date > to) continue;
+      const k = u.songId;
+      const cur = byId.get(k) || { title: u.title, author: u.author, ccli: u.ccli, copyright: u.copyright, times: 0, last: '' };
+      cur.times++;
+      if (u.date > cur.last) cur.last = u.date;
+      const song = songById(u.songId);
+      if (song) { cur.title = song.title; cur.ccli = song.ccli || cur.ccli; cur.author = song.author || cur.author; }
+      byId.set(k, cur);
+    }
+    rows = [...byId.values()].sort((a, b) => b.times - a.times || a.title.localeCompare(b.title));
+    $('#ur-table', el).innerHTML = rows.length ? `<table style="width:100%;border-collapse:collapse">
+      <thead><tr style="text-align:left;color:var(--muted);font-size:12px"><th style="padding:6px">Song</th><th>Author</th><th>CCLI #</th><th style="text-align:right">Times used</th><th style="text-align:right;padding-right:6px">Last used</th></tr></thead>
+      <tbody>${rows.map((r) => `<tr style="border-top:1px solid var(--border)"><td style="padding:7px 6px;font-weight:600">${esc(r.title)}</td><td>${esc(r.author)}</td><td>${esc(r.ccli || '—')}</td><td style="text-align:right">${r.times}</td><td style="text-align:right;padding-right:6px">${esc(r.last)}</td></tr>`).join('')}</tbody></table>
+      <p class="muted small">${rows.length} songs · ${rows.reduce((a, r) => a + r.times, 0)} uses. Songs without a CCLI number can be given one in Edit song.</p>` : '<div class="empty">No songs were shown in this period.</div>';
+  };
+  const setRange = (k) => { if (ranges[k]) { $('#ur-from', el).value = ranges[k][0]; $('#ur-to', el).value = ranges[k][1]; } draw(); };
+  $('#ur-range', el).onchange = (e) => setRange(e.target.value);
+  $('#ur-from', el).onchange = $('#ur-to', el).onchange = () => { $('#ur-range', el).value = 'custom'; draw(); };
+  setRange('month');
+  $('#ur-csv', el).onclick = async () => {
+    const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = ['Title,Author,CCLI Song Number,Copyright,Times Used,Last Used', ...rows.map((r) => [r.title, r.author, r.ccli, r.copyright, r.times, r.last].map(q).join(','))].join('\r\n');
+    const file = await api.invoke('file:saveText', { defaultPath: `Logos song usage ${$('#ur-from', el).value} to ${$('#ur-to', el).value}.csv`, filters: [{ name: 'CSV', extensions: ['csv'] }], text: csv });
+    if (file) toast('Saved ' + baseName(file), false, 2500);
+  };
+  $('#ur-clear', el).onclick = async () => {
+    if (!(await confirmBox('Clear the whole song usage log? Save a CSV first if you still need it.', 'Clear log'))) return;
+    checkpoint('Clear usage log', ['usage']);
+    S.usage = [];
+    save('usage');
+    draw();
+  };
+}
+
+// Update notice — Logos never updates itself.
+function showUpdateBanner(info) {
+  UI.update = info;
+  $('#update-banner')?.remove();
+  const b = document.createElement('div');
+  b.id = 'update-banner';
+  b.innerHTML = `<b>Logos ${esc(info.version)} is available</b><span class="muted">You have ${esc(info.current)}.</span>
+    <button class="btn sm" data-u="notes">What's new</button><button class="btn sm primary" data-u="get">Download</button>
+    <button class="btn sm" data-u="later">Later</button><button class="btn sm" data-u="skip">Skip this version</button>`;
+  document.body.appendChild(b);
+  b.onclick = (e) => {
+    const a = e.target.closest('[data-u]')?.dataset.u;
+    if (!a) return;
+    if (a === 'get') api.invoke('shell:openExternal', info.url);
+    if (a === 'notes') {
+      modal(`<header><h2>${esc(info.name)}</h2><span class="muted small">${esc((info.date || '').slice(0, 10))}</span></header>
+        <div class="body"><pre style="white-space:pre-wrap;font-family:inherit;margin:0;line-height:1.5">${esc(info.notes || 'No notes.')}</pre></div>
+        <footer><span class="grow"></span><button class="btn" data-close>Close</button></footer>`).el.style.width = 'min(720px,100%)';
+      return;
+    }
+    if (a === 'skip') { S.settings.skippedVersion = info.version; save('settings'); }
+    b.remove();
+  };
+}
+
+async function checkUpdatesNow() {
+  busy('Checking for updates…');
+  let r;
+  try { r = await api.invoke('update:check'); } finally { busy(null); }
+  if (r.status === 'available') { S.settings.skippedVersion = null; save('settings'); showUpdateBanner(r); }
+  else if (r.status === 'latest') toast(`You have the latest version (${r.current}).`, false, 2500);
+  else toast('Could not check for updates: ' + (r.message || 'no internet?'), true, 4000);
+}
+
+// Phone remote commands and search
+function handleRemote(cmd) {
+  if (!cmd || typeof cmd !== 'object') return;
+  switch (cmd.action) {
+    case 'next': return next();
+    case 'prev': return prev();
+    case 'mode': return ['black', 'clear', 'logo'].includes(cmd.mode) ? setMode(cmd.mode) : null;
+    case 'golive': return goLiveFromPreview();
+    case 'plan': {
+      const plan = currentPlan();
+      const i = +cmd.index;
+      if (!plan.items[i]) return;
+      const item = buildItem(plan.items[i], i);
+      UI.planSel = plan.items[i].id;
+      openItem(item, 0);
+      setLive(item, 0);
+      return;
+    }
+    case 'show': {
+      if (!cmd.src || typeof cmd.src !== 'object') return;
+      const item = buildItem(cmd.src);
+      if (!item.slides.length) return;
+      openItem(item);
+      setLive(item, item.focus ?? 0);
+      return;
+    }
+    case 'textScale': return adjustText(cmd.delta > 0 ? 'bigger' : cmd.delta < 0 ? 'smaller' : 'reset');
+    case 'timer': return timerOp(cmd.op, cmd.minutes);
+    case 'stageMessage': UI.stageMessage = String(cmd.text || '').slice(0, 200); publishShow(); return;
+    case 'ticker': return cmd.on === false ? hideTicker() : showTicker(String(cmd.text || '').slice(0, 300));
+  }
+}
+
+function remoteSearch({ id, q }) {
+  const results = [];
+  try {
+    const query = parseQuery(q);
+    const ref = parseReference(q, bookNames());
+    if (ref?.chapter && UI.bible) {
+      const r = clampReference(UI.bible, ref);
+      if (r) results.push({ code: 'B', title: formatReference(UI.bible, r.book, r.chapter, r.vStart, r.vEnd), sub: UI.bible.books[r.book].chapters[r.chapter - 1][(r.vStart || 1) - 1], src: bibleSrc(r) });
+    }
+    if (!query.empty) {
+      for (const { item: s } of searchList(S.songs, query, songFields, 10)) results.push({ code: 'S', title: s.title, sub: firstLine(s.lyrics), src: { type: 'song', songId: s.id } });
+      if (UI.bibleIndex) for (const v of searchVerses(UI.bibleIndex, query, { limit: 12 }).results) results.push({ code: 'B', title: formatReference(UI.bible, v.b, v.c, v.v), sub: v.text, src: bibleSrc({ book: v.b, chapter: v.c, vStart: v.v, vEnd: v.v }) });
+      for (const { item: p } of searchList(S.presentations, query, presFields, 5)) results.push({ code: 'P', title: p.name, sub: methodName(p.method), src: { type: 'presentation', presentationId: p.id } });
+      for (const { item: x } of searchList(S.media, query, (x) => [{ text: x.name, weight: 1 }], 5)) results.push({ code: x.type[0].toUpperCase(), title: x.name, sub: x.type, src: { type: 'media', mediaId: x.id } });
+    }
+  } catch (e) {
+    console.error(e);
+  }
+  api.send('remote:searchResult', { id, results });
+}
+
+// Instant scripture (global shortcut box)
+function quickScripture({ text, live }) {
+  const ref = parseReference(text, bookNames());
+  const r = ref?.chapter && UI.bible ? clampReference(UI.bible, ref) : null;
+  if (!r) return toast(`“${text}” isn't a Bible reference.`, true, 2500);
+  const item = buildItem(bibleSrc(r));
+  if (UI.tab !== 'bible') { UI.tab = 'bible'; renderTabs(); }
+  UI.q.bible = formatReference(UI.bible, r.book, r.chapter, r.vStart, r.vEnd);
+  renderList();
+  openItem(item);
+  if (live) setLive(item, item.focus ?? 0);
+  toast((live ? 'Live: ' : 'In preview: ') + item.slides[item.focus ?? 0]?.label, false, 1800);
+}
+
+// ---------------------------------------------------------------------------
 // Start
 function renderAll() {
   renderTopbar();
@@ -1765,11 +2654,16 @@ async function init() {
   api.on('operator:key', (k) => handleKey({ ...k, target: document.body }));
   api.on('displays:changed', (d) => { S.displays = d; renderTopbar(); });
   api.on('output:mediaStatus', (st) => { UI.mediaStatus = st; renderMediaBar(); });
+  api.on('output:tickerDone', () => { UI.ticker.on = false; renderTopbar(); publishShow(); });
+  api.on('remote:command', handleRemote);
+  api.on('remote:search', remoteSearch);
+  api.on('quick:scripture', quickScripture);
+  api.on('update:available', (info) => { if (S.settings.skippedVersion !== info.version) showUpdateBanner(info); });
   bindDropAndPaste();
   checkMissingMedia();
 }
 
-window.logosDebug = { importFiles, openSongEditor };
+window.logosDebug = { importFiles, openSongEditor, openLoopEditor, openSermonEditor, openUsageReport, openStage, openRemote, adjustText, undo, showUpdateBanner, removePlanItem, S, UI };
 
 init().catch((e) => {
   console.error(e);

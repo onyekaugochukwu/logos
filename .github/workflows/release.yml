@@ -1,8 +1,9 @@
 name: Build and release
 
-# Builds the Windows installer and portable .exe on a Windows runner.
-# - Push a tag like v0.1.0 to publish a GitHub release with both files attached.
-# - Or run it by hand from the Actions tab (it then only uploads the files as build artifacts).
+# Builds Logos for Windows, macOS and Linux.
+# - Push a tag like v0.2.0 (or publish a release with a new tag on GitHub) to attach
+#   every build to that GitHub release.
+# - Or run it by hand from the Actions tab: the files are then kept as build artifacts.
 on:
   push:
     tags: ['v*']
@@ -12,8 +13,25 @@ permissions:
   contents: write
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            args: --win nsis portable --x64
+            files: |
+              dist/Logos-Setup-*.exe
+              dist/Logos-Portable-*.exe
+          - os: macos-latest
+            args: --mac dmg --x64 --arm64
+            files: dist/Logos-*-mac-*.dmg
+          - os: ubuntu-latest
+            args: --linux AppImage deb --x64
+            files: |
+              dist/Logos-*-linux-*.AppImage
+              dist/Logos-*-linux-*.deb
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,19 +40,17 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
-      - run: npx electron-builder --win nsis portable --x64 --publish never
+      - run: npx electron-builder ${{ matrix.args }} --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       - uses: actions/upload-artifact@v4
         with:
-          name: logos-windows
-          path: |
-            dist/Logos-Setup-*.exe
-            dist/Logos-Portable-*.exe
-      - name: Publish release
+          name: logos-${{ matrix.os }}
+          path: ${{ matrix.files }}
+      - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: Logos ${{ github.ref_name }}
           generate_release_notes: true
-          files: |
-            dist/Logos-Setup-*.exe
-            dist/Logos-Portable-*.exe
+          files: ${{ matrix.files }}

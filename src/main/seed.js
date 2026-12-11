@@ -189,7 +189,19 @@ function defaults() {
       defaultSongTheme: 't-midnight',
       defaultBibleTheme: 't-scripture',
       defaultCountdownMinutes: 5,
-      currentPlanId: 'plan-1'
+      currentPlanId: 'plan-1',
+      secondaryBibleId: null,
+      remoteEnabled: false,
+      remotePin: '',
+      remotePort: 4316,
+      stageDisplayId: null,
+      streamDisplayId: null,
+      stream: { position: 'bottom', size: 54, color: '#FFFFFF', band: '#000000', bandOpacity: 0.65, background: '#00FF00', showReference: true, showSongs: true, showBible: true },
+      tickerRepeat: 3,
+      tickerSpeed: 'normal',
+      quickShortcut: 'CommandOrControl+Alt+B',
+      checkUpdates: true,
+      skippedVersion: null
     },
     songs: HYMNS.map((h) => ({ ...h, ccli: '', themeId: null, createdAt: now, updatedAt: now })),
     themes: [
@@ -202,6 +214,9 @@ function defaults() {
     ],
     media: [],
     presentations: [],
+    usage: [],
+    favorites: [],
+    recent: [],
     plans: [
       {
         id: 'plan-1',

@@ -1,15 +1,16 @@
 // Logos — main process.
-// Owns the two windows (operator console + projector output), the data folder,
-// projector/display detection and file imports (media, PowerPoint, PDF, Bibles).
+// Owns the windows (operator console, projector output, stage display, livestream output,
+// quick-scripture box), the data folder, projector/display detection, file imports,
+// the built-in web server (phone remote, tablets, OBS) and the update notice.
 
-const { app, BrowserWindow, ipcMain, screen, dialog, shell, clipboard, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, dialog, shell, clipboard, globalShortcut, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const os = require('os');
-const { execFile } = require('child_process');
 const crypto = require('crypto');
 const seed = require('./seed');
 const pptx = require('./pptx');
+const importers = require('./importers');
+const { createServer } = require('./server');
 
 // ---------- Data folder ----------
 // Portable build: keep data next to the .exe so the whole thing can live on a USB stick.
@@ -25,7 +26,8 @@ const dirs = {
 };
 for (const d of Object.values(dirs)) fs.mkdirSync(d, { recursive: true });
 
-const STORE_KEYS = ['settings', 'songs', 'media', 'themes', 'presentations', 'plans'];
+const STORE_KEYS = ['settings', 'songs', 'media', 'themes', 'presentations', 'plans', 'usage', 'favorites', 'recent'];
+const BACKUP_KEYS = ['settings', 'songs', 'media', 'themes', 'presentations', 'plans', 'usage', 'favorites'];
 
 function storePath(key) { return path.join(DATA_DIR, key + '.json'); }
 
@@ -48,8 +50,19 @@ function ensureSeed() {
   const defaults = seed.defaults();
   for (const key of STORE_KEYS) {
     const current = readStore(key);
-    if (current === undefined) writeStore(key, defaults[key]);
-    else if (key === 'settings') writeStore(key, { ...defaults.settings, ...current, branding: { ...defaults.settings.branding, ...(current.branding || {}) }, uiTheme: { ...defaults.settings.uiTheme, ...(current.uiTheme || {}) } });
+    if (current === undefined) {
+      if (key === 'settings') defaults.settings.remotePin = String(crypto.randomInt(1000, 10000));
+      writeStore(key, defaults[key]);
+    } else if (key === 'settings') {
+      const merged = {
+        ...defaults.settings, ...current,
+        branding: { ...defaults.settings.branding, ...(current.branding || {}) },
+        uiTheme: { ...defaults.settings.uiTheme, ...(current.uiTheme || {}) },
+        stream: { ...defaults.settings.stream, ...(current.stream || {}) }
+      };
+      if (!merged.remotePin) merged.remotePin = String(crypto.randomInt(1000, 10000));
+      writeStore(key, merged);
+    }
   }
 }
 
@@ -60,7 +73,7 @@ function backupOnce() {
     const target = path.join(dirs.backups, stamp);
     if (fs.existsSync(target)) return;
     fs.mkdirSync(target, { recursive: true });
-    for (const key of STORE_KEYS) {
+    for (const key of BACKUP_KEYS) {
       if (fs.existsSync(storePath(key))) fs.copyFileSync(storePath(key), path.join(target, key + '.json'));
     }
     const all = fs.readdirSync(dirs.backups).sort();
@@ -70,24 +83,47 @@ function backupOnce() {
   }
 }
 
+// Slide-deck folders no longer used by any deck (deleted decks are kept until the
+// next start so that Undo can bring them back).
+function cleanOrphanDecks() {
+  try {
+    const used = new Set((readStore('presentations') || []).map((p) => p.dir && path.basename(p.dir)));
+    for (const name of fs.readdirSync(dirs.presentations)) {
+      if (!used.has(name)) fs.rmSync(path.join(dirs.presentations, name), { recursive: true, force: true });
+    }
+  } catch (e) {
+    console.warn('cleanup failed', e);
+  }
+}
+
 // ---------- Windows ----------
 let operatorWin = null;
 let outputWin = null;
+let stageWin = null;
+let streamWin = null;
+let quickWin = null;
 let outputVisible = true;
 let lastOutputState = null;
+let lastShowState = {};
 
 function settings() { return readStore('settings') || seed.defaults().settings; }
+function saveSettings(patch) { const s = { ...settings(), ...patch }; writeStore('settings', s); return s; }
+
+function findDisplay(id) {
+  if (id == null || id === '' || id === 'window') return null;
+  return screen.getAllDisplays().find((d) => String(d.id) === String(id)) || null;
+}
 
 function pickOutputDisplay() {
   const displays = screen.getAllDisplays();
   const primary = screen.getPrimaryDisplay();
   const wanted = settings().outputDisplayId;
   if (wanted === 'window') return null; // user chose the test window
-  if (wanted != null) {
-    const d = displays.find((x) => String(x.id) === String(wanted));
-    if (d) return d;
-  }
-  return displays.find((d) => d.id !== primary.id) || null;
+  const d = findDisplay(wanted);
+  if (d) return d;
+  // Skip screens already used for the stage or livestream output.
+  const taken = new Set([String(settings().stageDisplayId), String(settings().streamDisplayId)]);
+  return displays.find((x) => x.id !== primary.id && !taken.has(String(x.id))) || displays.find((x) => x.id !== primary.id) || null;
 }
 
 function displayInfo() {
@@ -101,9 +137,13 @@ function displayInfo() {
     })),
     outputDisplayId: out ? String(out.id) : null,
     projectorConnected: !!out,
-    outputVisible
+    outputVisible,
+    stageOpen: !!stageWin,
+    streamOpen: !!streamWin
   };
 }
+
+const SECURE = { contextIsolation: true, nodeIntegration: false, sandbox: true };
 
 function createOperatorWindow() {
   operatorWin = new BrowserWindow({
@@ -114,13 +154,7 @@ function createOperatorWindow() {
     show: false,
     title: 'Logos',
     backgroundColor: '#F3F2EE',
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      spellcheck: true
-    }
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), ...SECURE, spellcheck: true }
   });
   operatorWin.removeMenu();
   operatorWin.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
@@ -130,13 +164,13 @@ function createOperatorWindow() {
   });
   operatorWin.on('closed', () => {
     operatorWin = null;
-    if (outputWin) outputWin.destroy();
+    for (const w of [outputWin, stageWin, streamWin, quickWin]) if (w && !w.isDestroyed()) w.destroy();
     app.quit();
   });
   // Never navigate away from the app if a link or file is dropped on the window.
   operatorWin.webContents.on('will-navigate', (e) => e.preventDefault());
   operatorWin.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:/.test(url)) shell.openExternal(url);
+    if (/^https:/.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
 }
@@ -157,13 +191,7 @@ function createOutputWindow() {
     skipTaskbar: !testMode,
     title: testMode ? 'Logos output (no projector found — test window)' : 'Logos output',
     backgroundColor: '#000000',
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      backgroundThrottling: false
-    }
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), ...SECURE, backgroundThrottling: false }
   });
   outputWin.removeMenu();
   outputWin.loadFile(path.join(__dirname, '..', 'renderer', 'output.html'));
@@ -173,15 +201,48 @@ function createOutputWindow() {
     if (display) {
       outputWin.setBounds(display.bounds);
       outputWin.setFullScreen(true);
-      outputWin.showInactive();
-    } else {
-      outputWin.showInactive();
     }
+    outputWin.showInactive();
   });
   outputWin.on('closed', () => {
     outputWin = null;
     if (operatorWin) sendDisplays();
   });
+  sendDisplays();
+}
+
+// Stage display / livestream windows show pages from the built-in server.
+function createPageWindow(kind) {
+  const isStage = kind === 'stage';
+  let win = isStage ? stageWin : streamWin;
+  if (win && !win.isDestroyed()) win.destroy();
+  if (isStage) stageWin = null; else streamWin = null;
+  const id = isStage ? settings().stageDisplayId : settings().streamDisplayId;
+  if (id == null || id === '') { sendDisplays(); return; }
+  const display = findDisplay(id);
+  const asWindow = !display;
+  win = new BrowserWindow({
+    ...(display ? display.bounds : { width: 960, height: 540 }),
+    show: false,
+    frame: asWindow,
+    title: isStage ? 'Logos stage display' : 'Logos livestream output',
+    backgroundColor: isStage ? '#000000' : settings().stream?.background || '#00FF00',
+    webPreferences: { ...SECURE, backgroundThrottling: false }
+  });
+  win.removeMenu();
+  const port = server.info().port;
+  win.loadURL(`http://127.0.0.1:${port}/${isStage ? 'stage' : 'stream'}?window=1`);
+  win.webContents.on('will-navigate', (e) => e.preventDefault());
+  win.once('ready-to-show', () => {
+    if (display) { win.setBounds(display.bounds); win.setFullScreen(true); }
+    win.showInactive();
+  });
+  win.on('closed', () => {
+    if (isStage && stageWin === win) stageWin = null;
+    if (!isStage && streamWin === win) streamWin = null;
+    sendDisplays();
+  });
+  if (isStage) stageWin = win; else streamWin = win;
   sendDisplays();
 }
 
@@ -194,7 +255,88 @@ function onDisplaysChanged() {
   clearTimeout(displayTimer);
   displayTimer = setTimeout(() => {
     createOutputWindow();
+    if (settings().stageDisplayId) createPageWindow('stage');
+    if (settings().streamDisplayId) createPageWindow('stream');
   }, 600);
+}
+
+// Small always-on-top box for "instant scripture" (global shortcut).
+function showQuickWindow() {
+  if (!quickWin || quickWin.isDestroyed()) {
+    const wa = screen.getPrimaryDisplay().workArea;
+    quickWin = new BrowserWindow({
+      width: 560, height: 132, x: Math.round(wa.x + (wa.width - 560) / 2), y: Math.round(wa.y + wa.height * 0.22),
+      frame: false, resizable: false, alwaysOnTop: true, skipTaskbar: true, show: false,
+      backgroundColor: '#1C1F26',
+      webPreferences: { preload: path.join(__dirname, 'preload.js'), ...SECURE }
+    });
+    quickWin.setAlwaysOnTop(true, 'screen-saver');
+    quickWin.loadFile(path.join(__dirname, '..', 'renderer', 'quick.html'));
+    quickWin.on('blur', () => quickWin && !quickWin.isDestroyed() && quickWin.hide());
+    quickWin.once('ready-to-show', () => { quickWin.show(); quickWin.focus(); });
+  } else {
+    quickWin.show();
+    quickWin.focus();
+    quickWin.webContents.send('quick:reset');
+  }
+}
+
+function registerShortcuts() {
+  globalShortcut.unregisterAll();
+  const acc = settings().quickShortcut || 'CommandOrControl+Alt+B';
+  try {
+    if (!globalShortcut.register(acc, showQuickWindow)) console.warn('shortcut taken', acc);
+  } catch (e) {
+    console.warn('bad shortcut', acc, e.message);
+  }
+}
+
+// ---------- Built-in web server ----------
+const server = createServer({
+  getState: () => lastShowState,
+  getSettings: settings,
+  onCommand: (cmd) => operatorWin && operatorWin.webContents.send('remote:command', cmd),
+  onSearch: (id, q) => (operatorWin ? operatorWin.webContents.send('remote:search', { id, q }) : server.resolveSearch(id, []))
+});
+
+async function serverInfo() {
+  const s = settings();
+  const info = server.info();
+  const addr = info.addresses[0] || '127.0.0.1';
+  const remoteUrl = `http://${addr}:${info.port}/?pin=${s.remotePin}`;
+  let qr = null;
+  try { qr = await require('qrcode').toDataURL(remoteUrl, { margin: 1, width: 360 }); } catch {}
+  return {
+    enabled: !!s.remoteEnabled, pin: s.remotePin, port: info.port, addresses: info.addresses, clients: info.clients,
+    remoteUrl, stageUrl: `http://${addr}:${info.port}/stage`, streamUrl: `http://127.0.0.1:${info.port}/stream`, qr
+  };
+}
+
+// ---------- Update notice (never installs anything by itself) ----------
+const RELEASES_API = 'https://api.github.com/repos/onyekaugochukwu/logos/releases/latest';
+function newer(a, b) {
+  const pa = String(a).replace(/^v/, '').split(/[.-]/).map((x) => parseInt(x, 10) || 0);
+  const pb = String(b).replace(/^v/, '').split(/[.-]/).map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < 3; i++) { if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0); }
+  return false;
+}
+async function checkForUpdate(manual = false) {
+  if (!manual && settings().checkUpdates === false) return { status: 'off' };
+  try {
+    const res = await net.fetch(RELEASES_API, { headers: { 'User-Agent': 'Logos/' + app.getVersion(), Accept: 'application/vnd.github+json' } });
+    if (res.status === 404) return { status: 'latest', current: app.getVersion() };
+    if (!res.ok) return { status: 'error', message: 'GitHub answered ' + res.status };
+    const j = await res.json();
+    const version = String(j.tag_name || '').replace(/^v/, '');
+    if (version && newer(version, app.getVersion())) {
+      const info = { status: 'available', version, current: app.getVersion(), name: j.name || 'Logos ' + version, url: j.html_url, notes: String(j.body || '').slice(0, 6000), date: j.published_at };
+      if (operatorWin && !manual) operatorWin.webContents.send('update:available', info);
+      return info;
+    }
+    return { status: 'latest', current: app.getVersion() };
+  } catch (e) {
+    return { status: 'error', message: e.message };
+  }
 }
 
 // ---------- IPC ----------
@@ -217,6 +359,7 @@ handle('store:getAll', () => {
 handle('store:set', (key, value) => {
   if (!STORE_KEYS.includes(key)) throw new Error('Unknown store ' + key);
   writeStore(key, value);
+  if (key === 'settings') registerShortcuts();
   return true;
 });
 
@@ -230,18 +373,20 @@ handle('bible:list', () => {
       try {
         // Read only the head to get id and name without parsing megabytes.
         const fd = fs.openSync(path.join(dir, f), 'r');
-        const buf = Buffer.alloc(400);
-        fs.readSync(fd, buf, 0, 400, 0);
+        const buf = Buffer.alloc(600);
+        fs.readSync(fd, buf, 0, 600, 0);
         fs.closeSync(fd);
         const head = buf.toString('utf8');
         const id = (head.match(/"id"\s*:\s*"([^"]+)"/) || [])[1] || f.replace(/\.json$/, '');
-        const name = (head.match(/"name"\s*:\s*"([^"]+)"/) || [])[1] || id;
-        list.push({ id, name, file: path.join(dir, f), builtin });
+        const name = (head.match(/"name"\s*:\s*"((?:[^"\\]|\\.)+)"/) || [])[1] || id;
+        list.push({ id, name: name.replace(/\\"/g, '"'), file: path.join(dir, f), builtin });
       } catch (e) {
         console.warn('bad bible file', f, e);
       }
     }
   }
+  // KJV first, then the rest alphabetically; imported Bibles after built-in ones.
+  list.sort((a, b) => (b.builtin - a.builtin) || (a.id === 'KJV' ? -1 : b.id === 'KJV' ? 1 : a.id.localeCompare(b.id)));
   return list;
 });
 handle('bible:load', (file) => fs.readFileSync(file, 'utf8'));
@@ -255,10 +400,31 @@ handle('bible:delete', (file) => {
   if (path.dirname(file) === dirs.bibles) fs.rmSync(file, { force: true });
   return true;
 });
+// Reads a Bible file for import; .zip files (eBible.org downloads) are opened and their text files returned.
+handle('bible:readImport', async (file) => {
+  if (/\.zip$/i.test(file)) {
+    const JSZip = require('jszip');
+    const zip = await JSZip.loadAsync(fs.readFileSync(file));
+    const entries = [];
+    for (const name of Object.keys(zip.files)) {
+      const f = zip.files[name];
+      if (f.dir || !/\.(xml|usfm|sfm|ptx|txt|json|csv|tsv)$/i.test(name)) continue;
+      entries.push({ name, text: (await f.async('string')).replace(/^﻿/, '') });
+    }
+    return { entries };
+  }
+  return { text: fs.readFileSync(file, 'utf8').replace(/^﻿/, '') };
+});
 
 handle('dialog:open', async (opts) => {
   const res = await dialog.showOpenDialog(operatorWin, opts);
   return res.canceled ? [] : res.filePaths;
+});
+handle('file:saveText', async ({ defaultPath, filters, text }) => {
+  const res = await dialog.showSaveDialog(operatorWin, { defaultPath, filters });
+  if (res.canceled || !res.filePath) return null;
+  fs.writeFileSync(res.filePath, text);
+  return res.filePath;
 });
 
 handle('file:exists', (paths) => paths.map((p) => fs.existsSync(p)));
@@ -274,6 +440,10 @@ handle('file:stat', (p) => {
 });
 handle('shell:openPath', (p) => shell.openPath(p || DATA_DIR));
 handle('shell:showItem', (p) => shell.showItemInFolder(p));
+handle('shell:openExternal', (url) => {
+  if (/^https:\/\//.test(url)) shell.openExternal(url);
+  return true;
+});
 
 handle('branding:setLogo', (src) => {
   const ext = path.extname(src).toLowerCase() || '.png';
@@ -281,6 +451,23 @@ handle('branding:setLogo', (src) => {
   fs.copyFileSync(src, dest);
   return dest;
 });
+
+// Song imports ------------------------------------------------------------
+handle('songs:readFiles', (files) => {
+  const out = [];
+  const errors = [];
+  for (const f of files) {
+    try {
+      const s = importers.readSongFile(f);
+      if (s) out.push(s); else errors.push(path.basename(f));
+    } catch (e) {
+      errors.push(path.basename(f));
+    }
+  }
+  return { songs: out, errors };
+});
+handle('songs:readFolder', (dir) => ({ songs: importers.readSongFolder(dir), errors: [] }));
+handle('songs:readEasyWorship', async (dir) => ({ songs: await importers.readEasyWorship(dir), errors: [] }));
 
 // Presentations ---------------------------------------------------------
 function newPresentationDir() {
@@ -299,34 +486,39 @@ handle('presentation:saveSlide', (dir, index, pngBytes) => {
   return file;
 });
 
-handle('presentation:deleteDir', (dir) => {
-  if (dir && path.resolve(dir).startsWith(path.resolve(dirs.presentations) + path.sep)) {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-  return true;
-});
+// Kept for compatibility; deck folders are now removed at the next start (see cleanOrphanDecks).
+handle('presentation:deleteDir', () => true);
 
 // Convert a PowerPoint/Keynote-ish file. Order of attempts:
 //   1. Microsoft PowerPoint (Windows) — exact look, each slide exported as a PNG.
-//   2. LibreOffice — converted to PDF; the renderer turns the PDF pages into images.
-//   3. Text only — slide text pulled straight out of the .pptx file.
+//   2. Keynote (Mac) — exported to PDF; the renderer turns the pages into images.
+//   3. LibreOffice (any system) — converted to PDF, same as above.
+//   4. Text only — slide text pulled straight out of the .pptx file.
 handle('presentation:convert', async (file) => {
   const ext = path.extname(file).toLowerCase();
   const { id, dir } = newPresentationDir();
   let texts = [];
-  if (ext === '.pptx') {
+  if (ext === '.pptx' || ext === '.ppsx') {
     try {
       texts = await pptx.extractText(file);
     } catch (e) {
       console.warn('text extraction failed', e);
     }
   }
-  if (process.platform === 'win32') {
+  if (process.platform === 'win32' && ext !== '.key') {
     try {
       const slides = await pptx.exportWithPowerPoint(file, dir);
       if (slides.length) return { id, dir, method: 'powerpoint', slides, texts };
     } catch (e) {
       console.warn('PowerPoint export failed:', e.message);
+    }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const pdf = await pptx.exportWithKeynote(file, dir);
+      if (pdf) return { id, dir, method: 'keynote', pdf, texts };
+    } catch (e) {
+      console.warn('Keynote export failed:', e.message);
     }
   }
   try {
@@ -378,17 +570,45 @@ ipcMain.handle('output:getState', () => lastOutputState);
 ipcMain.on('output:mediaStatus', (event, status) => {
   if (operatorWin) operatorWin.webContents.send('output:mediaStatus', status);
 });
+ipcMain.on('output:tickerDone', () => {
+  if (operatorWin) operatorWin.webContents.send('output:tickerDone');
+});
 // Keys pressed while the output window has focus still drive the show.
 ipcMain.on('output:key', (event, key) => {
   if (operatorWin) operatorWin.webContents.send('operator:key', key);
 });
 
+// Show summary for the phone remote, stage display and livestream page.
+ipcMain.on('show:state', (event, state) => {
+  lastShowState = state;
+  server.broadcast(state);
+});
+ipcMain.on('remote:searchResult', (event, { id, results }) => server.resolveSearch(id, results));
+
+// Quick scripture box
+ipcMain.on('quick:submit', (event, payload) => {
+  if (quickWin && !quickWin.isDestroyed()) quickWin.hide();
+  if (operatorWin) operatorWin.webContents.send('quick:scripture', payload);
+});
+ipcMain.on('quick:close', () => { if (quickWin && !quickWin.isDestroyed()) quickWin.hide(); });
+handle('quick:show', () => { showQuickWindow(); return true; });
+
 handle('displays:get', () => displayInfo());
 handle('displays:setOutput', (id) => {
-  const s = settings();
-  s.outputDisplayId = id;
-  writeStore('settings', s);
+  saveSettings({ outputDisplayId: id });
   createOutputWindow();
+  return displayInfo();
+});
+handle('stage:setDisplay', async (id) => {
+  saveSettings({ stageDisplayId: id || null });
+  await server.start();
+  createPageWindow('stage');
+  return displayInfo();
+});
+handle('stream:setDisplay', async (id) => {
+  saveSettings({ streamDisplayId: id || null });
+  await server.start();
+  createPageWindow('stream');
   return displayInfo();
 });
 handle('output:setVisible', (visible) => {
@@ -407,21 +627,43 @@ handle('output:setVisible', (visible) => {
   return displayInfo();
 });
 
+handle('server:info', () => serverInfo());
+handle('server:setEnabled', async (on) => {
+  saveSettings({ remoteEnabled: !!on });
+  await server.start();
+  return serverInfo();
+});
+handle('server:newPin', async () => {
+  saveSettings({ remotePin: String(crypto.randomInt(1000, 10000)) });
+  return serverInfo();
+});
+
+handle('update:check', () => checkForUpdate(true));
+
 // ---------- Startup ----------
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   ensureSeed();
   backupOnce();
+  cleanOrphanDecks();
+  await server.start();
   createOperatorWindow();
   createOutputWindow();
+  if (settings().stageDisplayId) createPageWindow('stage');
+  if (settings().streamDisplayId) createPageWindow('stream');
+  registerShortcuts();
   screen.on('display-added', onDisplaysChanged);
   screen.on('display-removed', onDisplaysChanged);
   screen.on('display-metrics-changed', onDisplaysChanged);
+  // Update notice: a few seconds after start, then every 6 hours. Never downloads or installs.
+  setTimeout(() => checkForUpdate(false), 8000);
+  setInterval(() => checkForUpdate(false), 6 * 3600 * 1000);
   // Developer self-test hook (used for automated screenshots); inactive in normal use.
   if (process.env.LOGOS_SELFTEST) {
-    setTimeout(() => require(process.env.LOGOS_SELFTEST)({ app, wins: () => ({ operatorWin, outputWin }) }), 3500);
+    setTimeout(() => require(process.env.LOGOS_SELFTEST)({ app, wins: () => ({ operatorWin, outputWin, stageWin, streamWin, quickWin }), server, showQuickWindow }), 3500);
   }
 });
 
+app.on('will-quit', () => globalShortcut.unregisterAll());
 app.on('window-all-closed', () => app.quit());
 
 // Allow a single copy of the app only; focus the running one.

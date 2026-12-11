@@ -60,11 +60,13 @@ function fitText(box, textEl, maxSize) {
   }
 }
 
-function textSlide(stage, slide, theme, branding) {
+function textSlide(stage, slide, theme, branding, adjust) {
   const hasCaption = !!slide.caption;
+  const offset = Number(adjust?.offset) || 0;
   const box = el('div', {
     position: 'absolute', left: '130px', right: '130px', top: '90px', bottom: hasCaption ? '170px' : '90px',
-    display: 'flex', alignItems: 'center', justifyContent: theme.align === 'left' ? 'flex-start' : 'center'
+    display: 'flex', alignItems: 'center', justifyContent: theme.align === 'left' ? 'flex-start' : 'center',
+    transform: offset ? `translateY(${offset}px)` : ''
   });
   const text = el('div', {
     fontFamily: fontStack(theme.font), color: theme.color || '#fff', lineHeight: '1.32',
@@ -72,7 +74,18 @@ function textSlide(stage, slide, theme, branding) {
     textTransform: theme.uppercase ? 'uppercase' : 'none',
     textShadow: theme.shadow ? '0 3px 14px rgba(0,0,0,0.55), 0 1px 2px rgba(0,0,0,0.6)' : 'none'
   });
-  text.textContent = slide.text || '';
+  if (slide.text2) {
+    // Two languages / translations: the second one sits under the first, a little smaller.
+    const a = el('div');
+    a.textContent = slide.text || '';
+    const rule = el('div', { width: '18%', height: '3px', margin: '0.35em auto', background: theme.captionColor || theme.color, opacity: '0.6', borderRadius: '2px' });
+    if (theme.align === 'left') rule.style.margin = '0.35em 0';
+    const b = el('div', { fontSize: '0.82em', opacity: '0.9', fontStyle: 'italic', color: theme.color2 || theme.color || '#fff' });
+    b.textContent = slide.text2;
+    text.append(a, rule, b);
+  } else {
+    text.textContent = slide.text || '';
+  }
   box.appendChild(text);
   stage.appendChild(box);
   if (hasCaption) {
@@ -85,7 +98,12 @@ function textSlide(stage, slide, theme, branding) {
     stage.appendChild(cap);
   }
   logoCorner(stage, branding);
-  return () => fitText(box, text, Number(theme.size) || 76);
+  const scale = Number(adjust?.scale) || 1;
+  return () => {
+    fitText(box, text, Number(theme.size) || 76);
+    // Operator's live size tweak (Ctrl+= / Ctrl+−) applies on top of the fitted size.
+    if (scale !== 1 && text.style.fontSize) text.style.fontSize = Math.round(parseFloat(text.style.fontSize) * scale) + 'px';
+  };
 }
 
 function logoScreen(stage, branding, extra) {
@@ -140,7 +158,7 @@ export function renderStage(stage, opts) {
   switch (slide.type) {
     case 'text':
       background(stage, theme, opts);
-      if (mode !== 'clear') fit = textSlide(stage, slide, theme, branding);
+      if (mode !== 'clear') fit = textSlide(stage, slide, theme, branding, opts.adjust);
       break;
     case 'image':
       stage.style.background = '#000';
