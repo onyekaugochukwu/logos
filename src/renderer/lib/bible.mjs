@@ -96,9 +96,10 @@ export function formatReference(bible, book, chapter, vStart, vEnd) {
 // Clamp a parsed reference to what exists in this Bible.
 export function clampReference(bible, ref) {
   const b = bible.books[ref.book];
-  if (!b) return null;
+  if (!b || !b.chapters.length) return null; // book not in this translation (e.g. a New Testament only Bible)
   const chapter = Math.min(Math.max(1, ref.chapter || 1), b.chapters.length);
-  const count = b.chapters[chapter - 1].length;
+  const count = (b.chapters[chapter - 1] || []).length;
+  if (!count) return null;
   let vStart = ref.vStart == null ? null : Math.min(Math.max(1, ref.vStart), count);
   let vEnd = ref.vEnd == null ? vStart : Math.min(Math.max(vStart || 1, ref.vEnd), count);
   return { book: ref.book, chapter, vStart, vEnd };

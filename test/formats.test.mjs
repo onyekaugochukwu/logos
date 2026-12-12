@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { parseBibleText, parseBibleEntries, parseUSFM, detectFormat } from '../src/renderer/lib/bible-formats.mjs';
-import { parseReference } from '../src/renderer/lib/bible.mjs';
+import { parseReference, clampReference } from '../src/renderer/lib/bible.mjs';
 import { songSlides } from '../src/renderer/lib/lyrics.mjs';
 
 const require = createRequire(import.meta.url);
@@ -77,4 +77,10 @@ test('song importers: OpenLyrics, OpenSong, SongSelect USR, RTF', () => {
 test('dual-language song slides', () => {
   const s = songSlides({ lyrics: 'Verse 1\na\nb\n\nChorus\nc', lyrics2: 'Verse 1\nA\nB\n\nChorus\nC' }, 4);
   assert.deepEqual(s.map((x) => x.text2), ['A\nB', 'C']);
+});
+
+test('partial Bibles: a missing book is reported, not a crash', () => {
+  const { bible } = parseBibleText('<XMLBIBLE><BIBLEBOOK bnumber="43"><CHAPTER cnumber="3"><VERS vnumber="16">Only John</VERS></CHAPTER></BIBLEBOOK></XMLBIBLE>');
+  assert.equal(clampReference(bible, { book: 1, chapter: 3, vStart: 1, vEnd: 1 }), null);
+  assert.deepEqual(clampReference(bible, { book: 42, chapter: 3, vStart: 16, vEnd: 16 }), { book: 42, chapter: 3, vStart: 16, vEnd: 16 });
 });
