@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { parseBibleText, parseBibleEntries, parseUSFM, detectFormat } from '../src/renderer/lib/bible-formats.mjs';
-import { parseReference, clampReference } from '../src/renderer/lib/bible.mjs';
+import { parseReference, clampReference, chapterSlides } from '../src/renderer/lib/bible.mjs';
 import { songSlides } from '../src/renderer/lib/lyrics.mjs';
 
 const require = createRequire(import.meta.url);
@@ -83,4 +83,11 @@ test('partial Bibles: a missing book is reported, not a crash', () => {
   const { bible } = parseBibleText('<XMLBIBLE><BIBLEBOOK bnumber="43"><CHAPTER cnumber="3"><VERS vnumber="16">Only John</VERS></CHAPTER></BIBLEBOOK></XMLBIBLE>');
   assert.equal(clampReference(bible, { book: 1, chapter: 3, vStart: 1, vEnd: 1 }), null);
   assert.deepEqual(clampReference(bible, { book: 42, chapter: 3, vStart: 16, vEnd: 16 }), { book: 42, chapter: 3, vStart: 16, vEnd: 16 });
+});
+
+test('combined verses (The Message style) become one slide with a range', () => {
+  const { bible } = parseBibleText('<XMLBIBLE><BIBLEBOOK bnumber="1"><CHAPTER cnumber="1"><VERS vnumber="1">One and two</VERS><VERS vnumber="3">Three</VERS><VERS vnumber="6">Six to eight</VERS><VERS vnumber="8"></VERS></CHAPTER></BIBLEBOOK></XMLBIBLE>');
+  const s = chapterSlides(bible, 0, 1, 1, 'MSG');
+  assert.deepEqual(s.map((x) => [x.label, x.text]), [['Genesis 1:1–2', 'One and two'], ['Genesis 1:3–5', 'Three'], ['Genesis 1:6–8', 'Six to eight']]);
+  assert.equal(s[0].caption, 'Genesis 1:1–2 (MSG)');
 });

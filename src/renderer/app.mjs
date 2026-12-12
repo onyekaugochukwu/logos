@@ -1075,6 +1075,7 @@ function bibleListHtml(qs, query, count) {
       count.textContent = `${formatReference(UI.bible, r.book, r.chapter, r.vStart, r.vEnd)} · Enter to show it`;
       UI.listIds = verses.map((_, i) => `v:${r.book}:${r.chapter}:${i + 1}`);
       html = verses.map((t, i) => {
+        if (!t) return ''; // combined into the verse before (e.g. The Message)
         const inRange = r.vStart != null && i + 1 >= r.vStart && i + 1 <= r.vEnd;
         return `<button class="row verse ${inRange ? 'sel' : ''}" data-id="v:${r.book}:${r.chapter}:${i + 1}"><span class="t">${r.chapter}:${i + 1}</span><span class="s">${esc(t)}</span></button>`;
       }).join('');

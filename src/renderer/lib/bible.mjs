@@ -134,23 +134,32 @@ export function searchVerses(index, q, { scope = 'all', limit = 1000 } = {}) {
 }
 
 // Turns a chapter into slides, `perSlide` verses each.
+// Paraphrases such as The Message combine verses: the text sits on the first verse and the
+// next verse numbers are empty. Those become one slide labelled with the range (e.g. 1:1–2).
 // second: optional second translation shown under the first (same verse numbers).
 export function chapterSlides(bible, book, chapter, perSlide, translationLabel, showReference = true, second = null) {
   const verses = bible.books[book].chapters[chapter - 1];
   const verses2 = second?.books[book]?.chapters[chapter - 1] || null;
+  const units = [];
+  verses.forEach((t, i) => {
+    if (!t && units.length) units[units.length - 1].last = i + 1;
+    else units.push({ first: i + 1, last: i + 1 });
+  });
+  const join = (arr, g) => (arr ? arr.slice(g.first - 1, g.last).filter(Boolean).join(' ') : '');
   const slides = [];
-  for (let i = 0; i < verses.length; i += perSlide) {
-    const group = verses.slice(i, i + perSlide);
-    const first = i + 1;
-    const last = i + group.length;
-    const text = group.length === 1 ? group[0] : group.map((t, k) => `${first + k} ${t}`).join(' ');
+  for (let u = 0; u < units.length; u += perSlide) {
+    const group = units.slice(u, u + perSlide);
+    const first = group[0].first;
+    const last = group[group.length - 1].last;
+    const textOf = (arr) => {
+      const parts = group.map((g) => ({ n: g.first, t: join(arr, g) })).filter((x) => x.t);
+      return group.length === 1 ? parts[0]?.t || '' : parts.map((x) => `${x.n} ${x.t}`).join(' ');
+    };
     const label2 = verses2 ? ` / ${second.id}` : '';
-    const ref = formatReference(bible, book, chapter, first, last) + (translationLabel ? ` (${translationLabel}${label2})` : '');
-    const slide = { type: 'text', kind: 'bible', text, caption: showReference ? ref : '', label: formatReference(bible, book, chapter, first, last), verse: first, verseEnd: last };
-    if (verses2) {
-      const g2 = verses2.slice(i, i + perSlide);
-      slide.text2 = g2.length === 1 ? g2[0] : g2.map((t, k) => (t ? `${first + k} ${t}` : '')).filter(Boolean).join(' ');
-    }
+    const label = formatReference(bible, book, chapter, first, last);
+    const ref = label + (translationLabel ? ` (${translationLabel}${label2})` : '');
+    const slide = { type: 'text', kind: 'bible', text: textOf(verses), caption: showReference ? ref : '', label, verse: first, verseEnd: last };
+    if (verses2) slide.text2 = textOf(verses2);
     slides.push(slide);
   }
   return slides;
